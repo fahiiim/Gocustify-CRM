@@ -34,7 +34,7 @@ PRIVATE_MEDIA_FOLDERS = {
 
 
 def private_media_root() -> Path:
-    return Path(settings.MEDIA_ROOT).expanduser().parent / "private_uploads"
+    return Path(settings.MEDIA_ROOT).resolve().parent / "private_uploads"
 
 
 class MediaStorageService:
@@ -128,6 +128,15 @@ class MediaStorageService:
             path = media_prefix + parts[1]
             return f"{settings.PUBLIC_BACKEND_URL.rstrip('/')}/{path.lstrip('/')}"
         return url
+
+    def normalize_media_url(self, url: str | None) -> str | None:
+        if not url:
+            return None
+        if "/media/private/" in url:
+            parts = url.split("/media/private/", 1)
+            prefix = f"{settings.API_V1_PREFIX.rstrip('/')}/media/private/"
+            return f"{settings.PUBLIC_BACKEND_URL.rstrip('/')}{prefix}{parts[1].lstrip('/')}"
+        return self.normalize_public_url(url)
 
     # Magic-byte signatures for the types MEDIA_ALLOWED_IMAGE_TYPES actually
     # allows. A declared Content-Type is attacker-controlled - without this,

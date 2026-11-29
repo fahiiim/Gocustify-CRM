@@ -303,6 +303,18 @@ class ConversationMixin:
             self._serialize_message_mentions(resolved_viewer_id, safe.get("mentions", [])),
         )
         attachments = safe.get("attachments") or self._legacy_message_attachments(safe.get("media_url"))
+        if attachments and hasattr(self, "media_storage"):
+            normalized_attachments = []
+            for att in attachments:
+                if isinstance(att, dict) and att.get("url"):
+                    att_copy = dict(att)
+                    att_copy["url"] = self.media_storage.normalize_media_url(att_copy["url"])
+                    normalized_attachments.append(att_copy)
+                else:
+                    normalized_attachments.append(att)
+            attachments = normalized_attachments
+        if safe.get("media_url") and hasattr(self, "media_storage"):
+            safe["media_url"] = self.media_storage.normalize_media_url(safe["media_url"])
         if viewer_id and safe.get("sender_user_id"):
             # Use sender_user_id to determine direction for all conversation types
             safe["sender_is_self"] = safe.get("sender_user_id") == viewer_id

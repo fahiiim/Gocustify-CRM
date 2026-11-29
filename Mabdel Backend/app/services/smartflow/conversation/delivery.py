@@ -29,7 +29,7 @@ class ConversationDeliveryMixin:
         """Send message to the actual platform. Returns True if delivered, False if failed/skipped.
         When a provider explains a failure, the reason is appended to ``errors``."""
         errors = errors if errors is not None else []
-        if platform in {"ai", "internal"}:
+        if platform in {"ai", "internal", "global_chat"}:
             return True  # no external delivery needed
 
         if platform == "sms":

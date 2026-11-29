@@ -9,6 +9,14 @@ const API_ORIGIN = (() => {
   }
 })();
 
+const DEV_INTERNAL_HOST_PATTERNS = [
+  /^localhost(:\d+)?$/,
+  /^127\.\d+\.\d+\.\d+(:\d+)?$/,
+  /^10\.\d+\.\d+\.\d+(:\d+)?$/,
+  /^192\.168\.\d+\.\d+(:\d+)?$/,
+  /^172\.(1[6-9]|2\d|3[01])\.\d+\.\d+(:\d+)?$/,
+];
+
 // Private attachment URLs (/media/private/...) require authentication, but
 // <img>/<audio>/<video> src and a plain <a href> can't attach an Authorization
 // header - the backend accepts the access token as a query param for this one
@@ -28,6 +36,21 @@ export function withAuth(url) {
   } catch {
     return url;
   }
+  // If the URL points to our private media path but was saved with a dev/local network IP,
+  // re-anchor it to our active API origin so browser mixed-content and unreachable LAN IPs are avoided.
+  if (
+    API_ORIGIN &&
+    parsed.origin !== API_ORIGIN &&
+    parsed.pathname.startsWith(PRIVATE_MEDIA_PATH_PREFIX) &&
+    DEV_INTERNAL_HOST_PATTERNS.some((pattern) => pattern.test(parsed.host))
+  ) {
+    try {
+      parsed = new URL(parsed.pathname + parsed.search, API_BASE_URL);
+    } catch {
+      // keep parsed as is
+    }
+  }
+
   if (!API_ORIGIN || parsed.origin !== API_ORIGIN) return url;
   if (!parsed.pathname.startsWith(PRIVATE_MEDIA_PATH_PREFIX)) return url;
   const token = localStorage.getItem('access_token');

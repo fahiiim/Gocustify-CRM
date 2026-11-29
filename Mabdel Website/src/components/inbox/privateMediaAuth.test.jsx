@@ -24,4 +24,11 @@ describe('withAuth', () => {
     const result = withAuth(url);
     expect(result).not.toContain('real-session-token');
   });
+
+  it('re-anchors dev/internal IP hosts for private-media path and attaches token', () => {
+    const url = 'http://10.10.28.179:8000/api/v1/media/private/message_attachments/owner1/file.png';
+    const result = withAuth(url);
+    expect(result).toContain(API_BASE_URL);
+    expect(result).toContain('token=real-session-token');
+  });
 });
