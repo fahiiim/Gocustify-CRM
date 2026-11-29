@@ -373,3 +373,74 @@ def test_control_characters_are_stripped_before_reaching_the_prompt(client, mock
     assert data["assistant_name"] == "Sarah"
     assert data["custom_instructions"] == "be warm"
     assert data["business_type"] == "Dental Clinic"
+
+
+def test_settings_language_defaults_to_en(client, mock_db):
+    headers, _ = _owner_with_org(client, mock_db, "aiset-lang-def@example.com")
+    response = client.get("/api/v1/smartflow/ai-call-settings", headers=headers)
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["language"] == "en"
+
+
+def test_settings_language_patch_and_persistence(client, mock_db):
+    headers, organization_id = _owner_with_org(client, mock_db, "aiset-lang-patch@example.com")
+    response = client.patch(
+        "/api/v1/smartflow/ai-call-settings",
+        headers=headers,
+        json={"language": "ar"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["language"] == "ar"
+
+    # Verify persisted in database
+    org = asyncio.run(mock_db.organizations.find_one({"organization_id": organization_id}))
+    assert org["ai_call_settings"]["language"] == "ar"
+
+    # Subsequent GET must return "ar"
+    get_res = client.get("/api/v1/smartflow/ai-call-settings", headers=headers)
+    assert get_res.status_code == 200, get_res.text
+    assert get_res.json()["data"]["language"] == "ar"
+
+    # Unrelated PATCH must preserve "ar"
+    second = client.patch(
+        "/api/v1/smartflow/ai-call-settings",
+        headers=headers,
+        json={"assistant_name": "Laila"},
+    )
+    assert second.status_code == 200, second.text
+    assert second.json()["data"]["language"] == "ar"
+    assert second.json()["data"]["assistant_name"] == "Laila"
+
+
+def test_settings_language_unsupported_returns_422(client, mock_db):
+    headers, _ = _owner_with_org(client, mock_db, "aiset-lang-err@example.com")
+    response = client.patch(
+        "/api/v1/smartflow/ai-call-settings",
+        headers=headers,
+        json={"language": "unsupported_code"},
+    )
+    assert response.status_code == 422, response.text
+
+
+def test_receptionist_greeting_uses_configured_arabic_language(mock_db):
+    async def _run():
+        await mock_db.organizations.insert_one(
+            {
+                "organization_id": "org-ar-test",
+                "name": "Al-Amal Clinic",
+                "ai_call_settings": {"language": "ar", "assistant_name": "Layla"},
+            }
+        )
+        user = await mock_db.users.insert_one({"organization_id": "org-ar-test"})
+        flow_service = SmartFlowService(mock_db)
+        agent = AIPhoneAgent("call_ar_1", GoCustifyAIService(), flow_service)
+        agent.user_id = str(user.inserted_id)
+
+        greeting = await agent._compose_greeting_text()
+        return greeting, agent.language
+
+    greeting_text, agent_lang = asyncio.run(_run())
+    assert agent_lang == "ar"
+    # Must contain Arabic intro or disclosure
+    assert "شكرًا لاتصالك" in greeting_text or "يتم تسجيل هذه المكالمة" in greeting_text

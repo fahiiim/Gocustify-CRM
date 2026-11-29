@@ -312,6 +312,10 @@ class AIPhoneAgent:
             # A persona is a nicety; never fail a live call over it.
             logger.warning("Call %s: could not load AI call settings", self.call_id, exc_info=True)
             self.call_settings = AICallSettingsService.merge_settings(None)
+        if not self.language_locked and self.call_settings.get("language"):
+            configured_lang = self.call_settings.get("language")
+            if configured_lang in call_phrases.SUPPORTED_LANGUAGES:
+                self.language = configured_lang
         return self.call_settings
 
     async def prewarm_greeting(self) -> None:

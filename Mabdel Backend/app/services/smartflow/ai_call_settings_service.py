@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 
 from app.core.exceptions import AppException
-from app.services.call_phrases import SUPPORTED_LANGUAGES
+from app.services.call_phrases import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES
 from app.utils.helpers import utc_now
 
 from ._base import SmartFlowBase
@@ -116,6 +116,8 @@ class AICallSettingsService(SmartFlowBase):
     DEFAULT_AI_CALL_SETTINGS = {
         "assistant_name": None,
         "voice_id": "female_warm",
+
+        "language": DEFAULT_LANGUAGE,
         "business_type": None,
         "custom_instructions": None,
         "greeting_inbound": None,
@@ -226,6 +228,21 @@ class AICallSettingsService(SmartFlowBase):
                     plan[key] = value.isoformat()
 
         merged["language_menu"] = self._validate_language_menu(merged.get("language_menu"))
+        if "language" in payload:
+            raw_lang = payload["language"]
+            if raw_lang:
+                cleaned_lang = str(raw_lang).strip().lower()
+                if cleaned_lang not in SUPPORTED_LANGUAGES:
+                    raise AppException(
+                        status_code=422,
+                        code="UNSUPPORTED_LANGUAGE",
+                        message=f"Language '{raw_lang}' is not supported. Supported languages: {list(SUPPORTED_LANGUAGES)}",
+                    )
+                merged["language"] = cleaned_lang
+            else:
+                merged["language"] = "en"
+        elif not merged.get("language"):
+            merged["language"] = "en"
         if merged.get("transfer_number"):
             merged["transfer_number"] = self._normalize_phone_value(merged["transfer_number"]) or None
         if merged.get("emergency_alert_phone"):

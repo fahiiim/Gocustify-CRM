@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.services.call_phrases import DEFAULT_LANGUAGE, SUPPORTED_LANGUAGES
+
 class DailyBreak(BaseModel):
     start_hour: int = Field(ge=0, le=23)
     end_hour: int = Field(ge=1, le=24)
@@ -216,6 +218,7 @@ class SmsWordingOverrides(BaseModel):
 class AICallSettingsResponse(BaseModel):
     assistant_name: str | None = None
     voice_id: str = "female_warm"
+    language: str = DEFAULT_LANGUAGE
     business_type: str | None = None
     custom_instructions: str | None = None
     greeting_inbound: str | None = None
@@ -284,6 +287,7 @@ class AICallSettingsUpdateRequest(BaseModel):
 
     assistant_name: str | None = Field(default=None, max_length=60)
     voice_id: str | None = Field(default=None, max_length=40)
+    language: str | None = Field(default=None, min_length=2, max_length=5)
     business_type: str | None = Field(default=None, max_length=80)
     custom_instructions: str | None = Field(default=None, max_length=2000)
     greeting_inbound: str | None = Field(default=None, max_length=500)
@@ -345,3 +349,15 @@ class AICallSettingsUpdateRequest(BaseModel):
         if value is None:
             return None
         return [item.strip()[:80] for item in value if item and item.strip()][:20]
+
+    @field_validator("language")
+    @classmethod
+    def _validate_language(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        code = value.strip().lower()
+        if code not in SUPPORTED_LANGUAGES:
+            raise ValueError(
+                f"Language '{value}' is not supported. Supported languages: {list(SUPPORTED_LANGUAGES)}"
+            )
+        return code
