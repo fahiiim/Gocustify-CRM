@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from app.schemas.smartflow._types import NotificationType
 
 class NotificationPreferences(BaseModel):
@@ -18,6 +18,7 @@ class NotificationPreferences(BaseModel):
 
 
 class NotificationSettingsUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     general_notification: bool | None = None
     sound: bool | None = None
     vibrate: bool | None = None
