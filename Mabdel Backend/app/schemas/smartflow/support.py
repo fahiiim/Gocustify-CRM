@@ -37,6 +37,7 @@ class SupportSessionCreateRequest(BaseModel):
 
 
 class SupportMessageCreateRequest(BaseModel):
+    session_id: str | None = None
     content: str = Field(min_length=1, max_length=3000)
     topic: Literal["general", "billing", "technical", "account"] | None = None
     attachment_url: str | None = Field(default=None, max_length=1000)
