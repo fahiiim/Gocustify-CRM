@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from math import ceil
 
+from bson import ObjectId
 from pymongo import ReturnDocument
 
 from app.core.config import settings
@@ -135,6 +136,7 @@ class CallHistoryService(SmartFlowBase):
         # an explicit override was passed (e.g. a BYO/custom scenario).
         from_number = payload.get("from_number") or await self._resolve_org_caller_id(user_id)
 
+        notes_val = (payload.get("script_notes") or payload.get("notes") or "").strip()[:1000] or None
         initial_log = await self.create_call_log(
             user_id,
             {
@@ -147,17 +149,40 @@ class CallHistoryService(SmartFlowBase):
                 "from_number": from_number,
                 "status": "queued",
                 "purpose": payload.get("purpose") or "follow_up",
-                "script_notes": (payload.get("script_notes") or "").strip()[:1000] or None,
+                "script_notes": notes_val,
+                "notes": notes_val,
             },
         )
         # initiate_outbound_call returns "queued" directly — it's already a valid
         # call_logs status literal, not a Telnyx event_type, so it needs no normalization.
-        provider_result = await self.call_service.initiate_outbound_call(
-            to_number=phone_number,
-            from_number=from_number,
-            user_id=user_id,
-            call_log_id=initial_log["id"],
-        )
+        try:
+            provider_result = await self.call_service.initiate_outbound_call(
+                to_number=phone_number,
+                from_number=from_number,
+                user_id=user_id,
+                call_log_id=initial_log["id"],
+            )
+        except Exception as exc:
+            # CB06: Transition initial queued log to failed if provider initiation fails
+            await self.db.call_logs.update_one(
+                {"_id": ObjectId(initial_log["id"])},
+                {
+                    "$set": {
+                        "status": "failed",
+                        "disposition": "failed",
+                        "error_message": str(exc),
+                        "updated_at": utc_now(),
+                    }
+                },
+            )
+            raise
+
+        # CB06: Do not regress status if an early webhook already progressed it beyond queued
+        current_db_call = await self.db.call_logs.find_one({"_id": ObjectId(initial_log["id"])})
+        provider_status = provider_result.get("status") or "queued"
+        if current_db_call and current_db_call.get("status") in ("in_progress", "answered", "completed", "failed"):
+            provider_status = current_db_call["status"]
+
         updated_log = await self.update_call_log(
             user_id,
             initial_log["id"],
@@ -165,7 +190,7 @@ class CallHistoryService(SmartFlowBase):
                 "phone_number": provider_result.get("to"),
                 "from_number": provider_result.get("from"),
                 "twilio_call_sid": provider_result.get("sid"),
-                "status": provider_result.get("status") or "queued",
+                "status": provider_status,
             },
         )
         return {
