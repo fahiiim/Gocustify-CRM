@@ -1,4 +1,4 @@
-# GoCustify Backend — FastAPI REST API
+# GoCustify Backend — FastAPI REST API By 'Fahim Sarker'
 
 <div align="center">
 
@@ -66,20 +66,20 @@ app/
 
 ## 🔑 API Namespaces
 
-| Prefix | Description |
-|---|---|
-| `/api/v1/auth` | Authentication & user management |
-| `/api/v1/smartflow/conversations` | Unified inbox |
-| `/api/v1/smartflow/contacts` | CRM contacts |
-| `/api/v1/smartflow/calls` | AI call management |
-| `/api/v1/smartflow/leases` | Lease document studio |
-| `/api/v1/smartflow/agreements` | Agreement generator |
-| `/api/v1/smartflow/bulk-messages` | Campaign management |
-| `/api/v1/smartflow/integrations` | Platform OAuth connections |
-| `/api/v1/smartflow/ai` | GPT-4o chat, voice, image |
-| `/api/v1/invoices` | Invoice CRUD & delivery |
-| `/api/v1/events` | Calendar events |
-| `/api/v1/dashboard/admin` | Admin analytics |
+| Prefix                            | Description                      |
+| --------------------------------- | -------------------------------- |
+| `/api/v1/auth`                    | Authentication & user management |
+| `/api/v1/smartflow/conversations` | Unified inbox                    |
+| `/api/v1/smartflow/contacts`      | CRM contacts                     |
+| `/api/v1/smartflow/calls`         | AI call management               |
+| `/api/v1/smartflow/leases`        | Lease document studio            |
+| `/api/v1/smartflow/agreements`    | Agreement generator              |
+| `/api/v1/smartflow/bulk-messages` | Campaign management              |
+| `/api/v1/smartflow/integrations`  | Platform OAuth connections       |
+| `/api/v1/smartflow/ai`            | GPT-4o chat, voice, image        |
+| `/api/v1/invoices`                | Invoice CRUD & delivery          |
+| `/api/v1/events`                  | Calendar events                  |
+| `/api/v1/dashboard/admin`         | Admin analytics                  |
 
 ---
 
@@ -127,8 +127,3 @@ See the root [README.md](../README.md#-environment-variables) for the full list 
 - **Lease/Agreement Generation** — AI-drafted legal documents
 - **Call Summarization** — post-call AI analysis and sentiment
 - **Reply Suggestions** — contextual message recommendations
-
-
-
-
-
