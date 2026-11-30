@@ -150,13 +150,21 @@ class TelnyxWebVoiceService:
         }
 
     async def set_registration(self, *, user_id: str, identity: str, active: bool) -> None:
+        # CB02: Derive registration identity from verified credential
+        verified_identity = identity
+        if ObjectId.is_valid(user_id):
+            try:
+                credential = await self.ensure_user_credential(user_id)
+                verified_identity = credential.get("sip_username") or identity
+            except Exception:
+                pass
         expires_at = utc_now() + timedelta(seconds=REGISTRATION_TTL_SECONDS)
         await self.db.voice_device_registrations.update_one(
             {"user_id": user_id},
             {
                 "$set": {
                     "user_id": user_id,
-                    "identity": identity,
+                    "identity": verified_identity,
                     "active": active,
                     "expires_at": expires_at if active else utc_now(),
                     "updated_at": utc_now(),
