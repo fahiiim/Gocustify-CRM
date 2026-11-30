@@ -953,9 +953,21 @@ class SmartFlowService(SmartFlowBase):
         }
 
     async def create_support_chat_message(self, user: dict, payload: dict) -> dict:
-        topic = payload.get("topic") or "general"
-        session_payload = await self.get_or_create_support_session(user, topic=topic)
-        session_id = session_payload["id"]
+        session_id = payload.get("session_id")
+        if session_id:
+            if not ObjectId.is_valid(session_id):
+                raise AppException(status_code=404, code="SESSION_NOT_FOUND", message="Support session not found.")
+            session = await self.db.support_sessions.find_one({"_id": ObjectId(session_id), "user_id": str(user["_id"])})
+            if not session:
+                raise AppException(status_code=404, code="SESSION_NOT_FOUND", message="Support session not found.")
+            if session.get("status") == "closed":
+                raise AppException(status_code=400, code="SESSION_CLOSED", message="This support session is closed.")
+            topic = payload.get("topic") or session.get("topic") or "general"
+        else:
+            topic = payload.get("topic") or "general"
+            session_payload = await self.get_or_create_support_session(user, topic=topic)
+            session_id = session_payload["id"]
+
         user_message = await self._create_support_message(
             user_id=str(user["_id"]),
             session_id=session_id,
