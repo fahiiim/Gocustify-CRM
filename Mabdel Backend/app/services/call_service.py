@@ -118,7 +118,7 @@ class CallService:
             ) from exc
         return response.model_dump() if hasattr(response, "model_dump") else dict(response)
 
-    async def answer_call(self, call_control_id: str, *, websocket_url: str | None = None) -> None:
+    async def answer_call(self, call_control_id: str, *, websocket_url: str | None = None, record_calls: bool = True) -> None:
         """Answer a ringing call. Pass ``websocket_url`` to bridge straight into the AI
         media stream; omit it when the call is about to be handed to a human instead
         (e.g. transferred into the browser dialer right after)."""
@@ -154,7 +154,8 @@ class CallService:
             logger.warning("Telnyx answer failed for %s: %s", call_control_id, exc)
             return
         if websocket_url:
-            await self.start_recording(call_control_id)
+            if record_calls:
+                await self.start_recording(call_control_id)
             await self.start_noise_suppression(call_control_id)
 
     async def start_noise_suppression(self, call_control_id: str) -> bool:
@@ -270,7 +271,7 @@ class CallService:
             logger.warning("Telnyx bridge failed for %s <-> %s: %s", call_control_id, with_call_control_id, exc)
             return False
 
-    async def start_streaming(self, call_control_id: str, *, websocket_url: str) -> bool:
+    async def start_streaming(self, call_control_id: str, *, websocket_url: str, record_calls: bool = True) -> bool:
         import asyncio
         client = self._client()
         logger.info("Telnyx start_streaming: call=%s url=%s", call_control_id, websocket_url)
@@ -293,7 +294,8 @@ class CallService:
 
         try:
             await asyncio.to_thread(_do_start_streaming)
-            await self.start_recording(call_control_id)
+            if record_calls:
+                await self.start_recording(call_control_id)
             await self.start_noise_suppression(call_control_id)
             return True
         except Exception as exc:
