@@ -55,7 +55,29 @@ async def download_private_media(
     safe_filename = MediaStorageService._safe_path_part(filename, "filename")
 
     team_ids = await resolve_team_user_ids(db, str(current_user["_id"]))
-    if safe_owner_id not in team_ids:
+    has_access = safe_owner_id in team_ids
+    if not has_access and safe_folder == "message_attachments":
+        # BE-N01: Check if the file is referenced in a conversation where current_user is a member
+        import re
+        current_user_id = str(current_user["_id"])
+        file_path_fragment = f"{safe_owner_id}/{safe_filename}"
+        escaped_fragment = re.escape(file_path_fragment)
+        message = await db.messages.find_one({
+            "$or": [
+                {"attachments.url": {"$regex": escaped_fragment}},
+                {"media_url": {"$regex": escaped_fragment}},
+            ]
+        })
+        if message:
+            conv_id = message.get("conversation_id")
+            if conv_id:
+                conv = await db.conversations.find_one({"_id": conv_id})
+                if conv:
+                    member_ids = [str(m) for m in conv.get("member_ids", [])]
+                    if current_user_id in member_ids or str(conv.get("user_id")) == current_user_id:
+                        has_access = True
+
+    if not has_access:
         raise AppException(status_code=403, code="MEDIA_FORBIDDEN", message="You do not have access to this file.")
 
     path = private_media_root() / safe_folder / safe_owner_id / safe_filename
