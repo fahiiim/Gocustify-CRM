@@ -44,14 +44,18 @@ async def _answer_with_ai_permission(call_id: str, service: SmartFlowService) ->
     """Apply the owner's answer permission on every browser fallback path."""
     log = await service.db.call_logs.find_one({"twilio_call_sid": call_id})
     user_id = (log or {}).get("user_id")
+    record_calls = True
     if user_id and user_id != "guest":
         organization_id = await service._resolve_organization_id(user_id)
+        org = await service.db.organizations.find_one({"organization_id": organization_id}) if organization_id else None
+        rec_config = ((org or {}).get("ai_call_settings") or {}).get("recording_config") or {}
+        if rec_config.get("record_calls") is False:
+            record_calls = False
         state = await service.resolve_capability(organization_id, "answer_calls")
         if state == "disabled":
-            org = await service.db.organizations.find_one({"organization_id": organization_id})
             target = ((org or {}).get("ai_call_settings") or {}).get("transfer_number")
             if target:
-                await call_service.answer_call(call_id)
+                await call_service.answer_call(call_id, record_calls=record_calls)
                 if await call_service.transfer_call(call_id, to_number=target):
                     return
             await call_service.hangup_call(call_id)
@@ -61,7 +65,12 @@ async def _answer_with_ai_permission(call_id: str, service: SmartFlowService) ->
             await ReceptionistActionService(service.db).request(user_id, tool="answer_call", arguments={},
                 capabilities=["answer_calls"], call_id=call_id, caller_phone=(log or {}).get("from_number"))
             return
-    await call_service.answer_call(call_id, websocket_url=call_service.build_media_stream_url(call_id))
+    import inspect
+    sig = inspect.signature(call_service.answer_call)
+    kwargs = {"websocket_url": call_service.build_media_stream_url(call_id)}
+    if "record_calls" in sig.parameters:
+        kwargs["record_calls"] = record_calls
+    await call_service.answer_call(call_id, **kwargs)
 
 # Call recordings are far bigger than the images/documents MEDIA_MAX_UPLOAD_BYTES is
 # sized for (mp3 runs roughly 1MB a minute).
@@ -521,10 +530,24 @@ async def _handle_call_status(service: SmartFlowService, call_id: str, event_typ
         and not call.get("ai_stream_started")
     ):
         logger.info("Outbound call %s answered: starting streaming to AI", call_id)
+        outbound_record_calls = True
         try:
-            started = await call_service.start_streaming(
-                call_id, websocket_url=call_service.build_media_stream_url(call_id)
-            )
+            call_user_id = call.get("user_id")
+            if call_user_id:
+                outbound_org_id = await service._resolve_organization_id(call_user_id)
+                outbound_org = await service.db.organizations.find_one({"organization_id": outbound_org_id}) if outbound_org_id else None
+                rec_cfg = ((outbound_org or {}).get("ai_call_settings") or {}).get("recording_config") or {}
+                if rec_cfg.get("record_calls") is False:
+                    outbound_record_calls = False
+        except Exception:
+            pass
+        try:
+            import inspect
+            sig = inspect.signature(call_service.start_streaming)
+            kwargs = {"websocket_url": call_service.build_media_stream_url(call_id)}
+            if "record_calls" in sig.parameters:
+                kwargs["record_calls"] = outbound_record_calls
+            started = await call_service.start_streaming(call_id, **kwargs)
             if started:
                 await service.db.call_logs.update_one(
                     {"_id": call["_id"]},
@@ -667,6 +690,23 @@ async def _process_recording(
             )
         except Exception:
             logger.exception("Call %s: could not store the recording", call_id)
+
+        # CB10: Check org recording policy: generate_transcripts
+        generate_transcripts = True
+        try:
+            from app.services.smartflow_service import SmartFlowService
+            org_id = await SmartFlowService(db)._resolve_organization_id(user_id) if user_id else None
+            if org_id:
+                org = await db.organizations.find_one({"organization_id": org_id})
+                rec_config = ((org or {}).get("ai_call_settings") or {}).get("recording_config") or {}
+                if rec_config.get("generate_transcripts") is False:
+                    generate_transcripts = False
+        except Exception:
+            pass
+
+        if not generate_transcripts:
+            logger.info("Call %s: Skipping transcript generation per org recording_config.", call_id)
+            return
 
         audio_b64 = base64.b64encode(resp.content).decode("utf-8")
 
@@ -861,6 +901,12 @@ async def call_stream(websocket: WebSocket, call_id: str) -> None:
     call_log = await db.call_logs.find_one({"twilio_call_sid": call_id})
     if not call_log:
         logger.warning("Call stream refused for unknown call id %s", call_id)
+        await websocket.close(code=1008)
+        return
+
+    # CB01: Deny expired / terminal calls
+    if call_log.get("status") in ("completed", "failed", "busy", "no-answer", "canceled"):
+        logger.warning("Call stream refused for terminal call %s (status=%s)", call_id, call_log.get("status"))
         await websocket.close(code=1008)
         return
     user_id_val = call_log.get("user_id") or "guest"
