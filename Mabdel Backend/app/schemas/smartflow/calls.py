@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from app.schemas.smartflow._types import CallType, CallStatus
 from app.schemas.smartflow.ai_call_settings import OutboundCallPurpose
 
@@ -85,6 +85,8 @@ class CallLogResponse(BaseModel):
     actions: list[str] = Field(default_factory=list)
     disposition: str | None = None
     disposition_label: str | None = None
+    script_notes: str | None = None
+    notes: str | None = None
 
 
 class OutboundCallRequest(BaseModel):
@@ -99,6 +101,15 @@ class OutboundCallRequest(BaseModel):
     # just falls back to a generic outbound framing rather than failing the call.
     purpose: str = Field(default="follow_up", max_length=64)
     script_notes: str | None = Field(default=None, max_length=1000)
+    notes: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def unify_notes(self) -> "OutboundCallRequest":
+        effective_notes = self.script_notes or self.notes
+        if effective_notes:
+            self.script_notes = effective_notes
+            self.notes = effective_notes
+        return self
 
 
 class OutboundCallResponse(BaseModel):
