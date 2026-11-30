@@ -62,7 +62,14 @@ class EventCreate(BaseModel):
             if start_time and end_time and end_time <= start_time:
                 raise ValueError("Event end time must be after start time.")
         self.category = (self.category or "General").strip() or "General"
-        self.timezone = (self.timezone or "UTC").strip() or "UTC"
+        tz = (self.timezone or "UTC").strip()
+        try:
+            import zoneinfo
+            if tz not in zoneinfo.available_timezones() and tz != "UTC":
+                tz = "UTC"
+        except Exception:
+            tz = "UTC"
+        self.timezone = tz
         return self
 
 
@@ -82,13 +89,30 @@ def _serialize_event(doc: dict[str, Any], current_user_id: str | None = None) ->
     participants = [str(item) for item in safe.get("participants", [])]
     attendee_count = int(safe.get("joinedCount") or len(participants))
     capacity = int(safe.get("participantLimit") or 0)
+    is_joined = bool(current_user_id and str(current_user_id) in participants)
+    is_creator = bool(current_user_id and str(safe.get("creatorId")) == str(current_user_id))
+
+    # Redact email-like host names (CB-2 / CB-N02)
+    host_name = safe.get("hostName") or safe.get("organizer") or "Host"
+    if "@" in host_name:
+        host_name = host_name.split("@")[0] or "Host"
+
     safe["category"] = safe.get("category") or "General"
-    safe["organizer"] = safe.get("hostName") or safe.get("organizer") or "Host"
+    safe["organizer"] = host_name
+    safe["hostName"] = host_name
     safe["attendee_count"] = attendee_count
     safe["capacity"] = capacity
-    safe["joined"] = bool(current_user_id and current_user_id in participants)
+    safe["joined"] = is_joined
     safe["timezone"] = safe.get("timezone") or "UTC"
-    safe["onlineLink"] = safe.get("onlineLink")
+
+    # CB-N02: Only reveal online join link to creator or joined attendee
+    if is_creator or is_joined:
+        safe["onlineLink"] = safe.get("onlineLink")
+    else:
+        safe["onlineLink"] = None
+
+    # CB-N02: Exclude raw participants list to protect user IDs
+    safe.pop("participants", None)
     return safe
 
 @router.get("/activities")
@@ -178,6 +202,8 @@ async def join_activity(
 async def list_events(
     search: str | None = None,
     category: str | None = None,
+    page: int | None = None,
+    limit: int | None = None,
     current_user: dict = Depends(get_current_user),
     db: AsyncIOMotorDatabase = Depends(get_mongo_database),
 ):
@@ -206,7 +232,25 @@ async def list_events(
         })
     if and_clauses:
         query["$and"] = and_clauses
-        
+
+    # CB-N03: If client passes pagination parameters, return structured page response
+    if page is not None or limit is not None:
+        p = max(1, page or 1)
+        lim = max(1, min(100, limit or 20))
+        total = await db.events.count_documents(query)
+        items = await db.events.find(query).sort("created_at", -1).skip((p - 1) * lim).limit(lim).to_list(length=lim)
+        import math
+        return success_response(
+            data={
+                "items": [_serialize_event(item, user_id) for item in items],
+                "total": total,
+                "page": p,
+                "limit": lim,
+                "pages": math.ceil(total / lim) if lim else 1,
+            },
+            message="Events listed successfully."
+        )
+
     items = await db.events.find(query).sort("created_at", -1).to_list(length=100)
     return success_response(
         data=[_serialize_event(item, user_id) for item in items],
