@@ -12,7 +12,12 @@ from __future__ import annotations
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 
-from app.api.v1.endpoints.calls import get_smartflow_service, get_voice_service, handle_telnyx_call_webhook
+from app.api.v1.endpoints.calls import (
+    get_smartflow_service,
+    get_voice_service,
+    handle_telnyx_call_webhook,
+    handle_telnyx_sms_webhook,
+)
 from app.services.smartflow_service import SmartFlowService
 from app.services.telnyx_web_voice_service import TelnyxWebVoiceService
 
@@ -27,3 +32,11 @@ async def telnyx_call_webhook_alias(
     voice_service: TelnyxWebVoiceService = Depends(get_voice_service),
 ) -> Response:
     return await handle_telnyx_call_webhook(request, background_tasks, service, voice_service)
+
+
+@router.post("/webhooks/telnyx/sms")
+async def telnyx_sms_webhook_alias(
+    request: Request,
+    service: SmartFlowService = Depends(get_smartflow_service),
+) -> Response:
+    return await handle_telnyx_sms_webhook(request, service)
