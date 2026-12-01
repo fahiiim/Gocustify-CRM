@@ -102,6 +102,7 @@ class OutboundCallRequest(BaseModel):
     purpose: str = Field(default="follow_up", max_length=64)
     script_notes: str | None = Field(default=None, max_length=1000)
     notes: str | None = Field(default=None, max_length=1000)
+    bypass_quiet_hours: bool = False
 
     @model_validator(mode="after")
     def unify_notes(self) -> "OutboundCallRequest":
