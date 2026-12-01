@@ -369,14 +369,12 @@ class AIPhoneAgent:
         disclosure = phrase("recording_disclosure", self.language)
 
         if custom:
-            # Written by the business in their own words — spoken verbatim rather than
-            # run through the phrase table. The disclosure still has to be mandatory,
-            # so it goes right after whatever the business used to name/introduce
-            # itself: we cannot parse their custom text for an "intro clause", but we
-            # can still name the business first ourselves when we know it, which is
-            # the compliance-relevant part — recorded before any pitch is spoken.
+            # Written by the business in their own words — substitute template
+            # placeholders ({business}, {first_name}, {date}, {time}, etc.) so
+            # nothing is ever read out with literal curly braces on a live call.
+            rendered_custom = await self._render_custom_greeting(custom, assistant_name=assistant_name)
             intro = f"This is {self.business_name}. " if self.business_name else ""
-            greeting_text = f"{intro}{disclosure} {custom}"
+            greeting_text = f"{intro}{disclosure} {rendered_custom}"
         else:
             if self.is_outbound:
                 # We rang them — "thanks for calling" would be backwards.
@@ -413,6 +411,82 @@ class AIPhoneAgent:
             greeting_text = f"{greeting_text} {menu_text}"
 
         return greeting_text
+
+    async def _render_custom_greeting(self, template: str, *, assistant_name: str | None = None) -> str:
+        """Resolves {business}, {assistant_name}, {first_name}, {name}, {date}, and
+        {time} inside custom greetings, cleaning up unresolved appointment/name
+        placeholders so literal braces are never spoken aloud."""
+        text = template
+        if not any(token in text for token in ("{business}", "{assistant_name}", "{first_name}", "{name}", "{date}", "{time}")):
+            return text
+
+        if "{business}" in text:
+            if self.business_name:
+                text = text.replace("{business}", self.business_name)
+            else:
+                text = re.sub(r"\s+(?:for|at|from)\s+\{business\}", "", text, flags=re.IGNORECASE)
+                text = text.replace("{business}", "our team")
+
+        if "{assistant_name}" in text:
+            text = text.replace("{assistant_name}", (assistant_name or "your virtual receptionist").strip())
+
+        need_name = "{first_name}" in text or "{name}" in text
+        need_schedule = "{date}" in text or "{time}" in text
+        resolved_name: str | None = None
+        resolved_date: str | None = None
+        resolved_time: str | None = None
+
+        call_log = getattr(self, "call_log", None) or {}
+        raw_log_name = (call_log.get("contact_name") or "").strip()
+        if raw_log_name and not raw_log_name.endswith(" Contact"):
+            resolved_name = raw_log_name
+
+        if (need_name or need_schedule) and self.caller_phone and self.user_id and self.user_id != "guest":
+            try:
+                number = self.flow_service._normalize_phone_value(self.caller_phone)
+                team_ids = await self.flow_service._resolve_team_user_ids(self.user_id)
+                if need_name and not resolved_name:
+                    contact = await self.flow_service.db.contacts.find_one(
+                        {"user_id": {"$in": team_ids}, "phone": number}, {"name": 1}
+                    )
+                    cname = ((contact or {}).get("name") or "").strip()
+                    if cname and not cname.endswith(" Contact"):
+                        resolved_name = cname
+                if need_schedule:
+                    from app.services.smartflow.appointment_service import AppointmentService
+                    upcoming = await AppointmentService(self.flow_service.db).find_upcoming(self.user_id, number)
+                    appts = (upcoming or {}).get("appointments") or []
+                    if appts:
+                        first_appt = appts[0]
+                        dt_val = first_appt.get("start_time") or first_appt.get("date")
+                        if isinstance(dt_val, datetime):
+                            resolved_date = dt_val.strftime("%B %d")
+                            resolved_time = dt_val.strftime("%I:%M %p").lstrip("0")
+                        elif first_appt.get("when"):
+                            parts = str(first_appt["when"]).split(" at ", 1)
+                            resolved_date = parts[0].strip()
+                            if len(parts) > 1:
+                                resolved_time = parts[1].strip()
+            except Exception:
+                logger.debug("Call %s: custom greeting context lookup failed", self.call_id, exc_info=True)
+
+        if need_name:
+            first_name = resolved_name.split()[0] if resolved_name else "there"
+            full_name = resolved_name or "there"
+            text = text.replace("{first_name}", first_name).replace("{name}", full_name)
+
+        if need_schedule:
+            if resolved_date:
+                text = text.replace("{date}", resolved_date)
+            if resolved_time:
+                text = text.replace("{time}", resolved_time)
+            # Clean up any unresolved date/time placeholders cleanly
+            text = re.sub(r"\s+(?:on|for)\s+\{date\}(?:\s+at\s+\{time\})?", "", text, flags=re.IGNORECASE)
+            text = re.sub(r"\s+at\s+\{time\}", "", text, flags=re.IGNORECASE)
+            text = text.replace("{date}", "").replace("{time}", "")
+            text = re.sub(r"\s{2,}", " ", text).strip()
+
+        return text
 
     async def acknowledge_language_switch(self) -> None:
         """Re-greets in the language the caller just picked on the keypad, so the
