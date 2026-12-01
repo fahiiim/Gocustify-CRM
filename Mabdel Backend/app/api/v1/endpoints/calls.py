@@ -38,6 +38,7 @@ active_sessions: dict[str, AIPhoneAgent] = {}
 # which inbound call to bridge into or fall back to AI for.
 BROWSER_RING_TIMEOUT_SECONDS = 18
 pending_browser_rings: dict[str, str] = {}
+_recently_ended_calls: dict[str, str] = {}
 
 
 async def _answer_with_ai_permission(call_id: str, service: SmartFlowService) -> None:
@@ -70,7 +71,12 @@ async def _answer_with_ai_permission(call_id: str, service: SmartFlowService) ->
     kwargs = {"websocket_url": call_service.build_media_stream_url(call_id)}
     if "record_calls" in sig.parameters:
         kwargs["record_calls"] = record_calls
-    await call_service.answer_call(call_id, **kwargs)
+    answered = await call_service.answer_call(call_id, **kwargs)
+    if answered is False:
+        await service.db.call_logs.update_one(
+            {"twilio_call_sid": call_id, "status": "ringing"},
+            {"$set": {"status": "missed", "updated_at": utc_now()}},
+        )
 
 # Call recordings are far bigger than the images/documents MEDIA_MAX_UPLOAD_BYTES is
 # sized for (mp3 runs roughly 1MB a minute).
@@ -257,6 +263,11 @@ async def handle_telnyx_call_webhook(
         if call_id in pending_browser_rings:
             background_tasks.add_task(_handle_browser_ring_hangup, call_id, payload, service)
         else:
+            # Record early hangup before background status task so a concurrent
+            # call.initiated handler does not answer or leave the log stuck "ringing".
+            if len(_recently_ended_calls) > 200:
+                _recently_ended_calls.pop(next(iter(_recently_ended_calls)), None)
+            _recently_ended_calls[call_id] = call_service.normalize_call_status("call.hangup", payload.hangup_cause)
             # The caller may have abandoned the call while a browser ring was still
             # outstanding for it — stop ringing the team member for a call that's
             # already gone rather than leaving it to time out on its own.
@@ -349,18 +360,22 @@ async def _handle_incoming_call(
     user_id = str(attribution_user["_id"]) if attribution_user else "guest"
 
     now = utc_now()
+    ended_status = _recently_ended_calls.pop(call_id, None)
     await service.db.call_logs.insert_one(
         {
             "user_id": user_id,
             "twilio_call_sid": call_id,
             "from_number": from_number,
             "phone_number": to_number,
-            "status": "ringing",
+            "status": ended_status or "ringing",
             "direction": "inbound",
             "timestamp": now.isoformat(),
             "created_at": now,
         }
     )
+    if ended_status:
+        logger.info("Call %s: hangup already received before answer; skipping AI/browser ring", call_id)
+        return
 
     if user_id != "guest":
         notify_user_id = active_registration["user_id"] if active_registration else user_id
@@ -375,6 +390,14 @@ async def _handle_incoming_call(
             )
         except Exception:
             logger.warning("Push notification for incoming call failed", exc_info=True)
+
+    late_ended_status = _recently_ended_calls.pop(call_id, None)
+    if late_ended_status:
+        await service.db.call_logs.update_one(
+            {"twilio_call_sid": call_id, "status": "ringing"},
+            {"$set": {"status": late_ended_status, "updated_at": utc_now()}},
+        )
+        return
 
     if active_registration and active_registration.get("identity"):
         # Someone on the team is live in the browser dialer — ring their WebRTC
