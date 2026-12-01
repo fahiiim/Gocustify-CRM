@@ -139,3 +139,105 @@ def test_outbound_call_notes_unification(client, mock_db, monkeypatch):
     call_log = res.json()["data"]["call_log"]
     assert call_log["script_notes"] == "Patient needs appointment follow-up notes"
     assert call_log["notes"] == "Patient needs appointment follow-up notes"
+
+
+def test_custom_greeting_placeholders_are_resolved(mock_db):
+    import asyncio
+    from bson import ObjectId
+    from app.services.ai_phone_agent import AIPhoneAgent
+    from app.services.gocustify_ai_service import GoCustifyAIService
+    from app.services.smartflow_service import SmartFlowService
+
+    async def _run():
+        flow_service = SmartFlowService(mock_db)
+        owner_oid = ObjectId()
+        owner_id = str(owner_oid)
+        await mock_db.business_profiles.insert_one({"user_id": owner_id, "business_name": "Neurogebra"})
+        await mock_db.users.insert_one({"_id": owner_oid, "organization_id": "org-greet"})
+        await mock_db.organizations.insert_one(
+            {
+                "organization_id": "org-greet",
+                "ai_call_settings": {
+                    "greeting_inbound": "Thank you for calling {business}. How can I help?",
+                    "greeting_outbound": "Hi {first_name}, this is {business} reminding you about your appointment on {date} at {time}.",
+                },
+            }
+        )
+
+        # Inbound without caller name
+        inbound_agent = AIPhoneAgent("call-in-1", GoCustifyAIService(), flow_service)
+        inbound_agent.user_id = owner_id
+        inbound_text = await inbound_agent._compose_greeting_text()
+        assert "{business}" not in inbound_text
+        assert "Thank you for calling Neurogebra." in inbound_text
+
+        # Outbound without contact or appointment -> falls back naturally without curly braces
+        outbound_agent = AIPhoneAgent("call-out-1", GoCustifyAIService(), flow_service)
+        outbound_agent.user_id = owner_id
+        outbound_agent.is_outbound = True
+        outbound_text = await outbound_agent._compose_greeting_text()
+        assert "{" not in outbound_text and "}" not in outbound_text
+        assert "Hi there, this is Neurogebra" in outbound_text
+
+    asyncio.run(_run())
+
+
+def test_early_hangup_prevents_stuck_ringing_call_log(client, mock_db, monkeypatch):
+    import asyncio, json
+    from app.api.v1.endpoints import calls as calls_endpoint
+    from app.core.config import settings
+    from app.services.call_service import CallService
+
+    monkeypatch.setattr(settings, "TELNYX_VALIDATE_SIGNATURE", False)
+
+    answered_calls: list[str] = []
+
+    async def fake_answer(self, call_control_id: str, **kwargs):
+        answered_calls.append(call_control_id)
+        return True
+
+    monkeypatch.setattr(CallService, "answer_call", fake_answer)
+    calls_endpoint._recently_ended_calls.clear()
+
+    hangup_payload = json.dumps(
+        {
+            "data": {
+                "event_type": "call.hangup",
+                "payload": {
+                    "call_control_id": "v3:early-hangup-1",
+                    "direction": "incoming",
+                    "hangup_cause": "originator_cancel",
+                },
+            }
+        }
+    )
+    assert client.post("/api/v1/calls/webhook", content=hangup_payload).status_code == 200
+
+    init_payload = json.dumps(
+        {
+            "data": {
+                "event_type": "call.initiated",
+                "payload": {
+                    "call_control_id": "v3:early-hangup-1",
+                    "direction": "incoming",
+                    "from": "+17865550101",
+                    "to": "+19995550199",
+                },
+            }
+        }
+    )
+    assert client.post("/api/v1/calls/webhook", content=init_payload).status_code == 200
+
+    assert answered_calls == []
+    log = asyncio.run(mock_db.call_logs.find_one({"twilio_call_sid": "v3:early-hangup-1"}))
+    assert log is not None
+    assert log["status"] != "ringing"
+
+
+def test_outbound_bypass_quiet_hours_schema():
+    from app.schemas.smartflow.calls import OutboundCallRequest
+
+    req = OutboundCallRequest(phone_number="+12125550123", bypass_quiet_hours=True)
+    assert req.bypass_quiet_hours is True
+    default_req = OutboundCallRequest(phone_number="+12125550123")
+    assert default_req.bypass_quiet_hours is False
