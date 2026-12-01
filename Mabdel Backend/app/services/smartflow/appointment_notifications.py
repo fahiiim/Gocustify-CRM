@@ -168,7 +168,7 @@ class AppointmentNotifier(ConversationService):
             # opt-in (send_due_reminders only ever queries businesses that turned it on).
             if kind != "reminder" and not ((org or {}).get("ai_call_settings") or {}).get("sms_confirmations_enabled", True):
                 return None
-            business = (org or {}).get("business_name") or owner.get("business_name") or owner.get("full_name") or "Your appointment"
+            business = await self._resolve_business_name(owner_user_id, owner, org, fallback="Your appointment")
             tz_name = ((org or {}).get("business_hours") or {}).get("timezone")
             templates = TEMPLATES.get(language or "en", TEMPLATES["en"])
             when = format_when(starts_at, tz_name, language if language in TEMPLATES else "en")
@@ -222,7 +222,7 @@ class AppointmentNotifier(ConversationService):
             org = await self.db.organizations.find_one({"organization_id": organization_id}) if organization_id else None
             if not ((org or {}).get("ai_call_settings") or {}).get("sms_confirmations_enabled", True):
                 return None
-            business = (org or {}).get("business_name") or owner.get("business_name") or owner.get("full_name") or "Your business"
+            business = await self._resolve_business_name(owner_user_id, owner, org, fallback="Your business")
             try:
                 text = template.format(business=business)
             except (KeyError, IndexError, ValueError):
@@ -248,6 +248,19 @@ class AppointmentNotifier(ConversationService):
         except Exception:
             logger.warning("Could not queue the outbound-call follow-up text", exc_info=True)
             return None
+
+    async def _resolve_business_name(
+        self, owner_user_id: str, owner: dict, org: dict | None, *, fallback: str
+    ) -> str:
+        """Resolve the business display name from business_profiles first, then org/owner."""
+        profile = await self.db.business_profiles.find_one({"user_id": owner_user_id}, {"business_name": 1})
+        profile_name = ((profile or {}).get("business_name") or "").strip()
+        if profile_name:
+            return profile_name
+        org_name = ((org or {}).get("business_name") or (org or {}).get("company_name") or (org or {}).get("name") or "").strip()
+        if org_name:
+            return org_name
+        return (owner.get("business_name") or owner.get("full_name") or fallback).strip()
 
     async def _sms_allowed(self, user_id: str, organization_id: str | None, phone: str, name: str | None, text: str) -> bool:
         state = await self.resolve_capability(organization_id, "send_sms")
