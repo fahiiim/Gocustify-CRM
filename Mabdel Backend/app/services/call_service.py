@@ -118,7 +118,7 @@ class CallService:
             ) from exc
         return response.model_dump() if hasattr(response, "model_dump") else dict(response)
 
-    async def answer_call(self, call_control_id: str, *, websocket_url: str | None = None, record_calls: bool = True) -> None:
+    async def answer_call(self, call_control_id: str, *, websocket_url: str | None = None, record_calls: bool = True) -> bool:
         """Answer a ringing call. Pass ``websocket_url`` to bridge straight into the AI
         media stream; omit it when the call is about to be handed to a human instead
         (e.g. transferred into the browser dialer right after)."""
@@ -152,11 +152,12 @@ class CallService:
             client.calls.actions.answer(call_control_id, **kwargs)
         except telnyx.TelnyxError as exc:
             logger.warning("Telnyx answer failed for %s: %s", call_control_id, exc)
-            return
+            return False
         if websocket_url:
             if record_calls:
                 await self.start_recording(call_control_id)
             await self.start_noise_suppression(call_control_id)
+        return True
 
     async def start_noise_suppression(self, call_control_id: str) -> bool:
         """Cleans up the caller's inbound audio before it reaches us — reduces
