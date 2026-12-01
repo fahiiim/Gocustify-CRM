@@ -1,4 +1,4 @@
-# GoCustify Backend — FastAPI REST API By 'Fahim Sarker'
+# GoCustify Backend — FastAPI REST API By 'Fahim Sarker Mridul'
 
 <div align="center">
 
