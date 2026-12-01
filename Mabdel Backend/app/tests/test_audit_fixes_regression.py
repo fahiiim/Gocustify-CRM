@@ -241,3 +241,133 @@ def test_outbound_bypass_quiet_hours_schema():
     assert req.bypass_quiet_hours is True
     default_req = OutboundCallRequest(phone_number="+12125550123")
     assert default_req.bypass_quiet_hours is False
+
+
+def test_realtime_duplicate_booking_in_same_call_returns_existing_booking(mock_db, monkeypatch):
+    import asyncio
+    from app.services.realtime_receptionist import RealtimeReceptionist
+    from app.services.gocustify_ai_service import GoCustifyAIService
+    from app.services.smartflow_service import SmartFlowService
+
+    async def _run():
+        flow_service = SmartFlowService(mock_db)
+        receptionist = RealtimeReceptionist("call-dup-1", GoCustifyAIService(), flow_service)
+        receptionist.user_id = "guest"
+        receptionist.caller_phone = "+12813849905"
+
+        calls = 0
+
+        class FakeAppointments:
+            async def book(self, *args, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    return {
+                        "outcome": "booked",
+                        "when": "Wed Dec 2 at 2:00 PM",
+                        "appointment_id": "appt-1",
+                        "reason": None,
+                    }
+                return {"outcome": "unavailable", "reason": "That time is not available."}
+
+        monkeypatch.setattr(receptionist, "_appointments", lambda: FakeAppointments())
+
+        first = await receptionist._tool_book_appointment(
+            date="2026-12-02",
+            time="14:00",
+            first_name="Mahmoud",
+            last_name="Abdelkader",
+            caller_confirmed=True,
+        )
+        second = await receptionist._tool_book_appointment(
+            date="2026-12-02",
+            time="14:00",
+            first_name="Mahmoud",
+            last_name="Abdelkader",
+            caller_confirmed=True,
+        )
+        assert first["outcome"] == "booked"
+        assert second["outcome"] == "booked"
+        assert second["appointment_id"] == "appt-1"
+        assert second.get("already_booked_on_this_call") is True
+        assert calls == 1
+
+    asyncio.run(_run())
+
+
+def test_realtime_instructions_require_caller_name_readback(mock_db):
+    import asyncio
+    from app.services.realtime_receptionist import RealtimeReceptionist, TOOLS
+    from app.services.gocustify_ai_service import GoCustifyAIService
+    from app.services.smartflow_service import SmartFlowService
+
+    async def _run():
+        flow_service = SmartFlowService(mock_db)
+        receptionist = RealtimeReceptionist("call-name-readback", GoCustifyAIService(), flow_service)
+        instructions = await receptionist.build_instructions()
+        assert "caller's full name" in instructions
+
+    asyncio.run(_run())
+    book_tool = next(t for t in TOOLS if t["name"] == "book_appointment")
+    assert "caller's full name" in book_tool["parameters"]["properties"]["caller_confirmed"]["description"]
+
+
+def test_appointment_notifier_uses_business_profile_name(mock_db):
+    import asyncio
+    from bson import ObjectId
+    from app.services.smartflow.appointment_notifications import AppointmentNotifier
+
+    async def _run():
+        owner_oid = ObjectId()
+        owner_id = str(owner_oid)
+        await mock_db.users.insert_one({"_id": owner_oid, "full_name": "Mabdel Co.", "organization_id": "org-notif"})
+        await mock_db.organizations.insert_one({"organization_id": "org-notif"})
+        await mock_db.business_profiles.insert_one({"user_id": owner_id, "business_name": "Neurogebra"})
+
+        notifier = AppointmentNotifier(mock_db)
+        owner = await mock_db.users.find_one({"_id": owner_oid})
+        org = await mock_db.organizations.find_one({"organization_id": "org-notif"})
+        name = await notifier._resolve_business_name(owner_id, owner, org, fallback="Your appointment")
+        assert name == "Neurogebra"
+
+    asyncio.run(_run())
+
+
+def test_telnyx_sms_webhook_marks_carrier_rejected_message_failed(client, mock_db, monkeypatch):
+    import asyncio, json
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "TELNYX_VALIDATE_SIGNATURE", False)
+
+    async def _seed():
+        await mock_db.messages.insert_one(
+            {
+                "user_id": "u1",
+                "platform": "sms",
+                "direction": "outbound",
+                "content": "Confirmed",
+                "status": "sent",
+                "provider_message_id": "msg-telnyx-40010",
+            }
+        )
+
+    asyncio.run(_seed())
+
+    webhook_payload = json.dumps(
+        {
+            "data": {
+                "event_type": "message.finalized",
+                "payload": {
+                    "id": "msg-telnyx-40010",
+                    "errors": [{"code": "40010", "title": "Not 10DLC registered"}],
+                    "to": [{"phone_number": "+12813849905", "status": "delivery_failed"}],
+                },
+            }
+        }
+    )
+    res = client.post("/webhooks/telnyx/sms", content=webhook_payload)
+    assert res.status_code == 200
+
+    msg = asyncio.run(mock_db.messages.find_one({"provider_message_id": "msg-telnyx-40010"}))
+    assert msg["status"] == "failed"
+    assert "40010" in msg["delivery_error"]
