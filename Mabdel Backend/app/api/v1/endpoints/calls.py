@@ -41,6 +41,31 @@ pending_browser_rings: dict[str, str] = {}
 _recently_ended_calls: dict[str, str] = {}
 
 
+async def _prewarm_ai_session(
+    call_id: str,
+    call_log: dict,
+    service: SmartFlowService,
+    *,
+    is_outbound: bool,
+) -> None:
+    """Starts connecting RealtimeReceptionist (or prewarming classic TTS) while Telnyx brings up the media stream."""
+    user_id = call_log.get("user_id") or "guest"
+    if await choose_voice_engine(service.db, user_id) == "realtime":
+        agent = RealtimeReceptionist(call_id, ai_service, service, call_log=call_log, call_control=call_service)
+        agent.user_id = user_id
+        agent.is_outbound = is_outbound
+        agent.caller_phone = other_party_number(call_log)
+        active_sessions[call_id] = agent
+        asyncio.create_task(agent.connect())
+    else:
+        agent = AIPhoneAgent(call_id, ai_service, service)
+        agent.user_id = user_id
+        agent.is_outbound = is_outbound
+        agent.caller_phone = other_party_number(call_log)
+        active_sessions[call_id] = agent
+        asyncio.create_task(agent.prewarm_greeting())
+
+
 async def _answer_with_ai_permission(call_id: str, service: SmartFlowService) -> None:
     """Apply the owner's answer permission on every browser fallback path."""
     log = await service.db.call_logs.find_one({"twilio_call_sid": call_id})
@@ -77,6 +102,9 @@ async def _answer_with_ai_permission(call_id: str, service: SmartFlowService) ->
             {"twilio_call_sid": call_id, "status": "ringing"},
             {"$set": {"status": "missed", "updated_at": utc_now()}},
         )
+        return
+    if answered is True and log and settings.OPENAI_API_KEY and call_id not in active_sessions:
+        await _prewarm_ai_session(call_id, log, service, is_outbound=False)
 
 # Call recordings are far bigger than the images/documents MEDIA_MAX_UPLOAD_BYTES is
 # sized for (mp3 runs roughly 1MB a minute).
@@ -293,6 +321,51 @@ async def handle_telnyx_call_webhook(
             background_tasks.add_task(_process_recording, service.db, call_id, call_log["user_id"], recording_url)
 
     # Telnyx expects a 200 with an empty body to acknowledge the event.
+    return JSONResponse(content={}, status_code=200)
+
+
+@router.post("/calls/sms-webhook")
+async def handle_telnyx_sms_webhook(
+    request: Request,
+    service: SmartFlowService = Depends(get_smartflow_service),
+) -> Response:
+    """Update SMS message status when Telnyx delivers message.sent / message.finalized callbacks."""
+    import json as _json
+
+    raw_body = await request.body()
+    await call_service.validate_telnyx_request(request, raw_body)
+    try:
+        envelope = _json.loads(raw_body)
+    except ValueError:
+        return JSONResponse(content={}, status_code=200)
+
+    data = envelope.get("data") or {}
+    event_type = data.get("event_type") or ""
+    payload = data.get("payload") or {}
+    provider_msg_id = payload.get("id")
+    if not provider_msg_id or event_type not in {"message.sent", "message.finalized"}:
+        return JSONResponse(content={}, status_code=200)
+
+    errors = payload.get("errors") or []
+    to_list = payload.get("to") or []
+    statuses = [str(item.get("status") or "").lower() for item in to_list if isinstance(item, dict)]
+
+    if errors or any(s in {"delivery_failed", "sending_failed"} for s in statuses):
+        err_detail = None
+        if errors and isinstance(errors[0], dict):
+            code = errors[0].get("code")
+            title = errors[0].get("title") or errors[0].get("detail")
+            err_detail = f"Telnyx {code}: {title}" if code else str(title)
+        await service.db.messages.update_one(
+            {"provider_message_id": str(provider_msg_id)},
+            {"$set": {"status": "failed", "delivery_error": err_detail or "Carrier delivery failed"}},
+        )
+    elif any(s == "delivered" for s in statuses):
+        await service.db.messages.update_one(
+            {"provider_message_id": str(provider_msg_id)},
+            {"$set": {"status": "delivered", "delivered_at": utc_now()}},
+        )
+
     return JSONResponse(content={}, status_code=200)
 
 
@@ -580,22 +653,7 @@ async def _handle_call_status(service: SmartFlowService, call_id: str, event_typ
                 # and render its greeting audio now, in that window, so the callee
                 # hears the first word as soon as the stream is live instead of waiting
                 # out a TTS round trip on top of it. call_stream picks this agent up.
-                if await choose_voice_engine(service.db, call["user_id"]) == "realtime":
-                    # Open the OpenAI session in that same window, so the first word is
-                    # not waiting on a connection handshake either.
-                    agent = RealtimeReceptionist(call_id, ai_service, service, call_log=call, call_control=call_service)
-                    agent.user_id = call["user_id"]
-                    agent.is_outbound = True
-                    agent.caller_phone = other_party_number(call)
-                    active_sessions[call_id] = agent
-                    asyncio.create_task(agent.connect())
-                else:
-                    agent = AIPhoneAgent(call_id, ai_service, service)
-                    agent.user_id = call["user_id"]
-                    agent.is_outbound = True
-                    agent.caller_phone = other_party_number(call)
-                    active_sessions[call_id] = agent
-                    asyncio.create_task(agent.prewarm_greeting())
+                await _prewarm_ai_session(call_id, call, service, is_outbound=True)
         except Exception as exc:
             logger.error("Failed to start outbound streaming for call %s: %s", call_id, exc)
 
