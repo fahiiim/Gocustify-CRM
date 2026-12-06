@@ -2,10 +2,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+import pytest
 from datetime import date, datetime, timezone
 
 from app.tests.test_realtime_receptionist import FakeCallControl, FakeOpenAI, _business, _receptionist
 from app.tests.test_stripe_connect import FakeAccount, _install_fake_stripe
+from app.services.call_service import CallService
+
+
+@pytest.fixture
+def sms_control(monkeypatch):
+    control = FakeCallControl()
+    async def send_sms(_service, **kwargs):
+        return await control.send_sms(**kwargs)
+    monkeypatch.setattr(CallService, "send_sms", send_sms)
+    return control
+
+
+def _confirmed_caller():
+    return json.dumps({"caller_name": "Nadia Rahman", "caller_confirmed": True})
 
 
 def _invoice_document(owner_id: str, *, status: str = "sent", client_phone: str | None = None, client_email: str | None = None, total_amount: float = 150.0) -> dict:
@@ -51,16 +66,16 @@ def _connect_stripe(mock_db, owner_id, monkeypatch) -> tuple[list, list]:
     return account_store, payment_link_calls
 
 
-def test_send_payment_link_finds_an_unpaid_invoice_by_phone_and_texts_it(client, mock_db, monkeypatch):
+def test_send_payment_link_finds_an_unpaid_invoice_by_phone_and_texts_it(client, mock_db, monkeypatch, sms_control):
     owner_id = _business(client, mock_db, monkeypatch, "paylink-phone@example.com")
     _connect_stripe(mock_db, owner_id, monkeypatch)
     asyncio.run(mock_db.invoices.insert_one(_invoice_document(owner_id, client_phone="+15551230000")))
 
-    control = FakeCallControl()
+    control = sms_control
 
     async def run():
         agent = _receptionist(mock_db, owner_id, FakeOpenAI(), control=control)
-        return await agent.run_tool("send_payment_link", json.dumps({}))
+        return await agent.run_tool("send_payment_link", _confirmed_caller())
 
     result = asyncio.run(run())
 
@@ -71,12 +86,12 @@ def test_send_payment_link_finds_an_unpaid_invoice_by_phone_and_texts_it(client,
     assert control.sms_sent[0]["to_number"] == "+15551230000"
     assert "INV-0001" in control.sms_sent[0]["message"] and "150.00" in control.sms_sent[0]["message"]
 
-    conversation = asyncio.run(mock_db.conversations.find_one({"user_id": owner_id, "platform": "ai_receptionist"}))
+    conversation = asyncio.run(mock_db.conversations.find_one({"user_id": owner_id, "platform": "sms"}))
     message = asyncio.run(mock_db.messages.find_one({"conversation_id": str(conversation["_id"])}))
     assert "INV-0001" in message["content"]
 
 
-def test_send_payment_link_finds_an_unpaid_invoice_by_email_when_phone_differs(client, mock_db, monkeypatch):
+def test_send_payment_link_finds_an_unpaid_invoice_by_email_when_phone_differs(client, mock_db, monkeypatch, sms_control):
     owner_id = _business(client, mock_db, monkeypatch, "paylink-email@example.com")
     _connect_stripe(mock_db, owner_id, monkeypatch)
     asyncio.run(
@@ -86,57 +101,57 @@ def test_send_payment_link_finds_an_unpaid_invoice_by_email_when_phone_differs(c
     )
     asyncio.run(mock_db.invoices.insert_one(_invoice_document(owner_id, client_email="nadia@example.com", client_phone=None)))
 
-    control = FakeCallControl()
+    control = sms_control
 
     async def run():
         agent = _receptionist(mock_db, owner_id, FakeOpenAI(), control=control)
-        return await agent.run_tool("send_payment_link", json.dumps({}))
+        return await agent.run_tool("send_payment_link", _confirmed_caller())
 
     result = asyncio.run(run())
     assert result["sent"] is True
     assert len(control.sms_sent) == 1
 
 
-def test_send_payment_link_refuses_safely_when_no_open_invoice_exists(client, mock_db, monkeypatch):
+def test_send_payment_link_refuses_safely_when_no_open_invoice_exists(client, mock_db, monkeypatch, sms_control):
     owner_id = _business(client, mock_db, monkeypatch, "paylink-none@example.com")
     _connect_stripe(mock_db, owner_id, monkeypatch)
 
-    control = FakeCallControl()
+    control = sms_control
 
     async def run():
         agent = _receptionist(mock_db, owner_id, FakeOpenAI(), control=control)
-        return await agent.run_tool("send_payment_link", json.dumps({}))
+        return await agent.run_tool("send_payment_link", _confirmed_caller())
 
     result = asyncio.run(run())
     assert result["sent"] is False
     assert control.sms_sent == []
 
 
-def test_send_payment_link_ignores_a_paid_invoice(client, mock_db, monkeypatch):
+def test_send_payment_link_ignores_a_paid_invoice(client, mock_db, monkeypatch, sms_control):
     owner_id = _business(client, mock_db, monkeypatch, "paylink-paid@example.com")
     _connect_stripe(mock_db, owner_id, monkeypatch)
     asyncio.run(mock_db.invoices.insert_one(_invoice_document(owner_id, client_phone="+15551230000", status="paid")))
 
-    control = FakeCallControl()
+    control = sms_control
 
     async def run():
         agent = _receptionist(mock_db, owner_id, FakeOpenAI(), control=control)
-        return await agent.run_tool("send_payment_link", json.dumps({}))
+        return await agent.run_tool("send_payment_link", _confirmed_caller())
 
     result = asyncio.run(run())
     assert result["sent"] is False
     assert control.sms_sent == []
 
 
-def test_send_payment_link_refuses_safely_when_stripe_is_not_connected(client, mock_db, monkeypatch):
+def test_send_payment_link_refuses_safely_when_stripe_is_not_connected(client, mock_db, monkeypatch, sms_control):
     owner_id = _business(client, mock_db, monkeypatch, "paylink-not-connected@example.com")
     asyncio.run(mock_db.invoices.insert_one(_invoice_document(owner_id, client_phone="+15551230000")))
 
-    control = FakeCallControl()
+    control = sms_control
 
     async def run():
         agent = _receptionist(mock_db, owner_id, FakeOpenAI(), control=control)
-        return await agent.run_tool("send_payment_link", json.dumps({}))
+        return await agent.run_tool("send_payment_link", _confirmed_caller())
 
     result = asyncio.run(run())
     assert result["sent"] is False
