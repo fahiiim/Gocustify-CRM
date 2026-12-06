@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import asyncio
 import json
 import logging
 from urllib.parse import quote
@@ -71,7 +72,7 @@ class CallService:
         client = self._client()
         request_from_number = from_number or settings.TELNYX_PHONE_NUMBER or ""
         try:
-            response = client.calls.dial(
+            response = await asyncio.to_thread(client.calls.dial,
                 connection_id=settings.TELNYX_VOICE_APPLICATION_ID or "",
                 to=to_number,
                 from_=request_from_number,
@@ -108,7 +109,7 @@ class CallService:
             }
             if media_urls:
                 kwargs["media_urls"] = media_urls
-            response = client.messages.send(**kwargs)
+            response = await asyncio.to_thread(client.messages.send, **kwargs)
         except telnyx.TelnyxError as exc:
             raise AppException(
                 status_code=502,
@@ -149,7 +150,7 @@ class CallService:
                 "stream_bidirectional_target_legs": "self",
             }
         try:
-            client.calls.actions.answer(call_control_id, **kwargs)
+            await asyncio.to_thread(client.calls.actions.answer, call_control_id, **kwargs)
         except telnyx.TelnyxError as exc:
             logger.warning("Telnyx answer failed for %s: %s", call_control_id, exc)
             return False
@@ -165,7 +166,7 @@ class CallService:
         real caller speech (e.g. by the barge-in energy check)."""
         client = self._client()
         try:
-            client.calls.actions.start_noise_suppression(
+            await asyncio.to_thread(client.calls.actions.start_noise_suppression,
                 call_control_id, direction="inbound", noise_suppression_engine="Krisp"
             )
             return True
@@ -181,7 +182,7 @@ class CallService:
         independently of this."""
         client = self._client()
         try:
-            client.calls.actions.start_recording(call_control_id, channels="single", format="mp3")
+            await asyncio.to_thread(client.calls.actions.start_recording, call_control_id, channels="single", format="mp3")
             return True
         except telnyx.TelnyxError as exc:
             logger.warning("Telnyx start_recording failed for %s: %s", call_control_id, exc)
@@ -190,7 +191,7 @@ class CallService:
     async def hangup_call(self, call_control_id: str) -> bool:
         client = self._client()
         try:
-            client.calls.actions.hangup(call_control_id)
+            await asyncio.to_thread(client.calls.actions.hangup, call_control_id)
             return True
         except telnyx.TelnyxError as exc:
             logger.warning("Telnyx hangup failed for %s: %s", call_control_id, exc)
@@ -203,7 +204,7 @@ class CallService:
             transfer_params = {"to": to_number}
             if hold_audio:
                 transfer_params["audio_url"] = hold_audio
-            client.calls.actions.transfer(call_control_id, **transfer_params)
+            await asyncio.to_thread(client.calls.actions.transfer, call_control_id, **transfer_params)
             return True
         except telnyx.TelnyxError as exc:
             logger.warning("Telnyx transfer failed for %s: %s", call_control_id, exc)
@@ -214,7 +215,7 @@ class CallService:
         client = self._client()
         hold_audio = audio_url or getattr(settings, "HOLD_MUSIC_URL", "https://assets.gocustify.com/audio/hold-music.mp3")
         try:
-            client.calls.actions.playback_start(call_control_id, audio_url=hold_audio)
+            await asyncio.to_thread(client.calls.actions.playback_start, call_control_id, audio_url=hold_audio)
             return True
         except telnyx.TelnyxError as exc:
             logger.warning("Telnyx playback_start failed for %s: %s", call_control_id, exc)
@@ -224,7 +225,7 @@ class CallService:
         """Stops hold music stream playback on an active call leg."""
         client = self._client()
         try:
-            client.calls.actions.playback_stop(call_control_id)
+            await asyncio.to_thread(client.calls.actions.playback_stop, call_control_id)
             return True
         except telnyx.TelnyxError as exc:
             logger.warning("Telnyx playback_stop failed for %s: %s", call_control_id, exc)
@@ -245,7 +246,7 @@ class CallService:
         self._validate_telnyx_outbound_config()
         client = self._client()
         try:
-            response = client.calls.dial(
+            response = await asyncio.to_thread(client.calls.dial,
                 connection_id=settings.TELNYX_VOICE_APPLICATION_ID or "",
                 to=sip_target,
                 from_=from_number or settings.TELNYX_PHONE_NUMBER or "",
@@ -266,7 +267,7 @@ class CallService:
         not need to already be answered)."""
         client = self._client()
         try:
-            client.calls.actions.bridge(call_control_id, call_control_id_to_bridge_with=with_call_control_id)
+            await asyncio.to_thread(client.calls.actions.bridge, call_control_id, call_control_id_to_bridge_with=with_call_control_id)
             return True
         except telnyx.TelnyxError as exc:
             logger.warning("Telnyx bridge failed for %s <-> %s: %s", call_control_id, with_call_control_id, exc)
