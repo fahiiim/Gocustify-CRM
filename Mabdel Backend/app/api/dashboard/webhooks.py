@@ -52,12 +52,14 @@ async def stripe_webhook(
 
     event_type = event.get("type")
 
-    if event_type == "checkout.session.completed":
+    if event_type in ("checkout.session.completed", "checkout.session.async_payment_succeeded"):
         session_object = event.get("data", {}).get("object", {})
         metadata_type = session_object.get("metadata", {}).get("type")
         if metadata_type == "invoice_payment":
             invoice_id = session_object["metadata"].get("invoice_id")
-            if invoice_id:
+            # Completing checkout can precede payment settlement. Only Stripe's
+            # paid result may close the outstanding balance.
+            if invoice_id and session_object.get("payment_status") == "paid":
                 await InvoiceService(db=db).mark_paid_from_stripe(invoice_id)
         elif metadata_type == "subscription_signup":
             await provision_owner_from_checkout_session(session_object, db)
