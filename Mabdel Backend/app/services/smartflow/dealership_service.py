@@ -11,16 +11,14 @@ from __future__ import annotations
 
 import re
 import logging
-from datetime import datetime
 from typing import Any
-import httpx
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.utils.helpers import utc_now, resolve_team_user_ids
 
 logger = logging.getLogger(__name__)
 
-# Standard dealership lot inventory defaults (used when dealership lot has not uploaded custom database yet)
+# Preview examples only. Never returned by a live inventory lookup.
 DEFAULT_DEALERSHIP_INVENTORY = [
     {
         "year": 2010,
@@ -96,8 +94,9 @@ DEFAULT_DEALERSHIP_INVENTORY = [
 
 
 class DealershipService:
-    def __init__(self, db: AsyncIOMotorDatabase | None = None) -> None:
+    def __init__(self, db: AsyncIOMotorDatabase | None = None, *, simulation: bool = False) -> None:
         self.db = db
+        self.simulation = simulation
 
     async def search_inventory(
         self,
@@ -107,73 +106,56 @@ class DealershipService:
     ) -> list[dict[str, Any]]:
         """Search dealership inventory by make, model, year, or keywords."""
         query_clean = (query or "").strip().lower()
-        if not query_clean:
-            return DEFAULT_DEALERSHIP_INVENTORY[:3]
-
-        tokens = re.findall(r"[a-z0-9]+", query_clean)
+        tokens = re.findall(r"[^\W_]+", query_clean)
+        tokens = [word for word in tokens if word not in {"a", "an", "the", "car", "cars", "vehicle", "vehicles", "find", "looking", "for"}]
+        if self.simulation:
+            return [row for row in DEFAULT_DEALERSHIP_INVENTORY if self._matches(row, tokens)][:5]
 
         # 1. Check custom inventory in MongoDB if present
         if self.db is not None and organization_id:
             try:
                 escaped_tokens = [re.escape(t.strip()) for t in tokens if t and t.strip()]
-                if not escaped_tokens:
-                    return []
-                regex_pattern = "|".join(escaped_tokens)
+                regex_pattern = "|".join(escaped_tokens) or ".*"
                 cursor = self.db.dealership_inventory.find(
                     {
                         "organization_id": organization_id,
                         "$or": [
+                            {"name": {"$regex": regex_pattern, "$options": "i"}},
+                            {"year": {"$regex": regex_pattern, "$options": "i"}},
+                            {"vin": {"$regex": regex_pattern, "$options": "i"}},
                             {"make": {"$regex": regex_pattern, "$options": "i"}},
                             {"model": {"$regex": regex_pattern, "$options": "i"}},
                             {"trim": {"$regex": regex_pattern, "$options": "i"}},
                         ],
                     }
-                ).limit(5)
-                custom_items = await cursor.to_list(length=5)
+                ).limit(100)
+                custom_items = await cursor.to_list(length=100)
                 if custom_items:
-                    for item in custom_items:
+                    matches = [item for item in custom_items if self._matches(item, tokens) and str(item.get("status", "")).lower() not in {"sold", "unavailable", "inactive"}]
+                    for item in matches:
                         item["id"] = str(item.pop("_id", ""))
-                    return custom_items
+                        item["source"] = "organization_inventory"
+                    if matches:
+                        return matches[:5]
             except Exception:
                 logger.warning("Error querying db.dealership_inventory", exc_info=True)
 
-        # 2. Try scraping / checking dealership website if provided
-        if website_url and website_url.startswith("http"):
+        # Only use the business's actual published structured listings.
+        if website_url:
             scraped = await self._scrape_dealership_website(website_url, tokens)
             if scraped:
                 return scraped
-
-        # 3. Match against lot inventory
-        matches = []
-        for car in DEFAULT_DEALERSHIP_INVENTORY:
-            text = f"{car['year']} {car['make']} {car['model']} {car['trim']}".lower()
-            match_score = sum(1 for token in tokens if token in text)
-            if match_score > 0:
-                matches.append((match_score, car))
-
-        if matches:
-            matches.sort(key=lambda x: x[0], reverse=True)
-            return [car for _, car in matches]
-
-        # In strict adherence to §25 anti-hallucination guardrails: do not synthesize
-        # or invent nonexistent vehicles, specs, or prices if not found on the lot or website.
         return []
 
+    @staticmethod
+    def _matches(car: dict, tokens: list[str]) -> bool:
+        text = " ".join(str(car.get(key) or "") for key in ("name", "year", "make", "model", "trim", "vin")).casefold()
+        return all(token in text for token in tokens)
+
     async def _scrape_dealership_website(self, url: str, tokens: list[str]) -> list[dict[str, Any]] | None:
-        """Lightweight live scraper for dealership website inventory."""
-        try:
-            async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
-                resp = await client.get(url, headers={"User-Agent": "GoCustify-Dealership-Inventory-Sync/1.0"})
-                if resp.status_code != 200:
-                    return None
-                html = resp.text
-                found = []
-                for car in DEFAULT_DEALERSHIP_INVENTORY:
-                    if car["make"].lower() in html.lower() and car["model"].lower() in html.lower():
-                        found.append(car)
-                return found or None
-        except Exception:
-            return None
+        from .vehicle_inventory import read_website_inventory
+        rows = await read_website_inventory(url)
+        return [row for row in rows if self._matches(row, tokens)][:5]
 
     async def confirm_test_drive(
         self,
@@ -188,29 +170,44 @@ class DealershipService:
         dealership_phone: str | None = None,
     ) -> dict[str, Any]:
         """Dispatches automated MMS confirmation with car picture & price and logs note in CRM."""
-        car_title = f"{vehicle.get('year')} {vehicle.get('make')} {vehicle.get('model')} {vehicle.get('trim', '')}".strip()
-        price_str = f"${vehicle.get('price'):,}" if isinstance(vehicle.get('price'), (int, float)) else str(vehicle.get('price') or "Call for Price")
-        image_url = vehicle.get("image_url") or "https://images.unsplash.com/photo-1621007947382-bb3c3994e3fb?w=800&auto=format&fit=crop&q=80"
+        car_title = vehicle.get("name") or " ".join(str(vehicle.get(key) or "") for key in ("year", "make", "model", "trim")).strip()
+        price_str = f"{vehicle.get('currency') or 'USD'} {vehicle['price']}" if vehicle.get("price") is not None else "Price to be confirmed by the sales team"
+        image_url = vehicle.get("image_url")
 
         confirmation_sms = (
             f"Hi {customer_name}! Your test drive for the {car_title} ({price_str}) "
             f"at {business_name} is confirmed for {date_str} at {time_str}. "
-            f"Vehicle details & window sticker photo: {image_url} . "
-            f"Please remember to bring your valid driver's license and proof of insurance."
+            + (f"Vehicle details: {vehicle['details_url']}. " if vehicle.get("details_url") else "")
+            + (f"Vehicle photo: {image_url}. " if image_url else "")
+            + "Please remember to bring your valid driver's license and proof of insurance."
         )
 
-        sms_result = {"status": "simulated"}
+        sent = False
+        message_id = None
+        error = None
         try:
-            from app.services.call_service import CallService
-            call_svc = CallService()
-            sms_result = await call_svc.send_sms(
-                to_number=customer_phone,
-                message=confirmation_sms,
-                from_number=dealership_phone,
-                media_urls=[image_url] if image_url else None,
-            )
+            from .appointment_notifications import AppointmentNotifier
+            notifier = AppointmentNotifier(self.db)
+            org_id = await notifier._resolve_organization_id(user_id)
+            if await notifier._sms_allowed(user_id, org_id, customer_phone, customer_name, confirmation_sms):
+                if image_url:
+                    from .vehicle_inventory import assert_public_destination
+                    import asyncio
+                    await asyncio.to_thread(assert_public_destination, image_url)
+                thread, contact_id = await notifier._sms_thread(user_id, org_id, customer_phone, customer_name)
+                message = await notifier.create_message(user_id, {
+                    "conversation_id": thread, "contact_id": contact_id, "platform": "sms", "direction": "outbound",
+                    "content": confirmation_sms, "automated": True, "_await_delivery": True,
+                    "attachments": [{"type": "image", "url": image_url}] if image_url else [],
+                })
+                sent = message.get("status") != "failed"
+                message_id = message.get("id")
+                error = message.get("delivery_error")
+            else:
+                error = "Vehicle confirmation requires approval or SMS is disabled."
         except Exception as exc:
             logger.warning("Could not dispatch live test drive MMS: %s", exc)
+            error = "Vehicle confirmation could not be sent. The booking is still saved."
 
         # Record activity in GoCustify CRM
         if self.db is not None and user_id:
@@ -235,7 +232,7 @@ class DealershipService:
                                 "price": price_str,
                                 "scheduled_at": f"{date_str} {time_str}",
                                 "timestamp": now,
-                                "note": f"Test drive scheduled for {car_title} ({price_str}) at {date_str} {time_str}. Confirmation MMS dispatched with photo.",
+                                "note": f"Test drive scheduled for {car_title} ({price_str}) at {date_str} {time_str}. Vehicle confirmation {'accepted by provider' if sent else 'not sent'}.",
                             }
                         },
                         "$set": {"updated_at": now},
@@ -251,7 +248,9 @@ class DealershipService:
             "price": price_str,
             "scheduled_time": f"{date_str} {time_str}",
             "customer_phone": customer_phone,
-            "mms_dispatched": True,
+            "mms_dispatched": sent,
+            "message_id": message_id,
+            "delivery_error": error,
             "image_url": image_url,
             "sms_summary": confirmation_sms,
         }
