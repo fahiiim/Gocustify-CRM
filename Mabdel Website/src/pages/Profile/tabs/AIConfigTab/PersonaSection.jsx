@@ -19,6 +19,18 @@ export default function PersonaSection({
               className="w-full bg-[#131A24] border border-[#243041] rounded-xl text-sm text-white px-3 py-3 outline-none focus:border-[#9333ea]/50"
             />
 
+            <label className={`${LABEL} mt-4`} htmlFor="receptionist-website">{t('aiprof_website_label')}</label>
+            <input
+              id="receptionist-website"
+              type="url"
+              maxLength={2048}
+              value={callSettings?.website_url || ''}
+              onChange={(event) => updateField('website_url', event.target.value)}
+              placeholder="https://example.com/inventory"
+              className="w-full bg-[#131A24] border border-[#243041] rounded-xl text-sm text-white px-3 py-3 outline-none focus:border-[#9333ea]/50"
+            />
+            <p className="text-[#A4B0B7] text-xs mt-2">{t('aiprof_website_hint')}</p>
+
             <label className={`${LABEL} mt-4`}>{t('aiprof_lbl_business_type')}</label>
             <p className="text-[#A4B0B7] text-xs mb-2">{t('aiprof_business_type_desc')}</p>
             <select
