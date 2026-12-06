@@ -17,6 +17,7 @@ from app.services.ai_phone_agent import MU_LAW_SILENCE, AIPhoneAgent, is_outboun
 from app.services.realtime_receptionist import RealtimeReceptionist, choose_voice_engine
 from app.services.gocustify_ai_service import GoCustifyAIService
 from app.core.exceptions import AppException
+from app.core.config import settings
 from app.utils.audio import utc_now
 from app.utils.helpers import resolve_organization_user_ids
 from bson import ObjectId
@@ -56,7 +57,7 @@ async def _prewarm_ai_session(
         agent.is_outbound = is_outbound
         agent.caller_phone = other_party_number(call_log)
         active_sessions[call_id] = agent
-        asyncio.create_task(agent.connect())
+        agent._spawn(agent.connect())
     else:
         agent = AIPhoneAgent(call_id, ai_service, service)
         agent.user_id = user_id
@@ -91,6 +92,10 @@ async def _answer_with_ai_permission(call_id: str, service: SmartFlowService) ->
             await ReceptionistActionService(service.db).request(user_id, tool="answer_call", arguments={},
                 capabilities=["answer_calls"], call_id=call_id, caller_phone=(log or {}).get("from_number"))
             return
+    # Start the speech-provider connection while the carrier is answering and
+    # enabling recording. Those SDK requests must not postpone the AI handshake.
+    if log and settings.OPENAI_API_KEY and call_id not in active_sessions:
+        await _prewarm_ai_session(call_id, log, service, is_outbound=False)
     import inspect
     sig = inspect.signature(call_service.answer_call)
     kwargs = {"websocket_url": call_service.build_media_stream_url(call_id)}
@@ -98,13 +103,14 @@ async def _answer_with_ai_permission(call_id: str, service: SmartFlowService) ->
         kwargs["record_calls"] = record_calls
     answered = await call_service.answer_call(call_id, **kwargs)
     if answered is False:
+        agent = active_sessions.pop(call_id, None)
+        if isinstance(agent, RealtimeReceptionist):
+            await agent.close()
         await service.db.call_logs.update_one(
             {"twilio_call_sid": call_id, "status": "ringing"},
             {"$set": {"status": "missed", "updated_at": utc_now()}},
         )
         return
-    if answered is True and log and settings.OPENAI_API_KEY and call_id not in active_sessions:
-        await _prewarm_ai_session(call_id, log, service, is_outbound=False)
 
 # Call recordings are far bigger than the images/documents MEDIA_MAX_UPLOAD_BYTES is
 # sized for (mp3 runs roughly 1MB a minute).
@@ -375,7 +381,7 @@ def _handle_keypad_digit(call_id: str, digit: str | None) -> None:
         return
     from app.services.smartflow.ivr_engine import ivr_engine
     agent = active_sessions.get(call_id)
-    if not agent:
+    if not agent or agent.call_settings is None:
         ivr_engine.buffer_dtmf(call_id, digit)
         return
     if not ivr_engine.process_digit(call_id, digit, agent):
@@ -1001,6 +1007,12 @@ async def call_stream(websocket: WebSocket, call_id: str) -> None:
             receptionist.caller_phone = other_party_number(call_log)
         receptionist.call_log = call_log
         if await receptionist.connect():
+            from app.services.smartflow.ivr_engine import ivr_engine
+            changed = False
+            for digit in ivr_engine.get_buffered_digits(call_id):
+                changed = receptionist.set_language_from_digit(digit) or changed
+            if changed:
+                await receptionist._send_openai({"type": "session.update", "session": {"type": "realtime", "instructions": await receptionist.build_instructions()}})
             receptionist.session_started_at = utc_now()
             active_sessions[call_id] = receptionist
             await _run_realtime_stream(websocket, call_id, receptionist)
