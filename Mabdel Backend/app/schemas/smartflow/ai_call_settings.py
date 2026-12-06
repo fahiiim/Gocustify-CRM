@@ -220,6 +220,7 @@ class AICallSettingsResponse(BaseModel):
     voice_id: str = "female_warm"
     language: str = DEFAULT_LANGUAGE
     business_type: str | None = None
+    website_url: str | None = None
     custom_instructions: str | None = None
     greeting_inbound: str | None = None
     greeting_outbound: str | None = None
@@ -289,6 +290,7 @@ class AICallSettingsUpdateRequest(BaseModel):
     voice_id: str | None = Field(default=None, max_length=40)
     language: str | None = Field(default=None, min_length=2, max_length=5)
     business_type: str | None = Field(default=None, max_length=80)
+    website_url: str | None = Field(default=None, max_length=2048)
     custom_instructions: str | None = Field(default=None, max_length=2000)
     greeting_inbound: str | None = Field(default=None, max_length=500)
     greeting_outbound: str | None = Field(default=None, max_length=500)
@@ -327,6 +329,12 @@ class AICallSettingsUpdateRequest(BaseModel):
     outbound_consent_config: dict | None = None
     crm_lead_config: dict | None = None
     industry_conditional_data: dict | None = None
+
+    @field_validator("website_url")
+    @classmethod
+    def _validate_website(cls, value: str | None) -> str | None:
+        from app.services.smartflow.vehicle_inventory import validate_website_url
+        return validate_website_url(value)
 
     @field_validator(
         "assistant_name", "business_type", "custom_instructions",
