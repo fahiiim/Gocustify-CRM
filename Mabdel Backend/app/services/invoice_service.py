@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
 import secrets
+import asyncio
 
 import stripe
 from bson import ObjectId
@@ -277,6 +278,11 @@ class InvoiceService:
 
     async def create_payment_link(self, owner_user_id: str, invoice_id: str) -> InvoiceResponse:
         invoice = await self._load_invoice(owner_user_id, invoice_id)
+        self._ensure_editable(invoice)
+        if invoice["total_amount"] <= 0:
+            raise AppException(409, "NO_OPEN_BALANCE", "This invoice has no amount to collect.")
+        if invoice.get("payment_url") and invoice.get("payment_link_amount") == invoice["total_amount"] and invoice.get("payment_link_currency") == invoice["currency"]:
+            return self._serialize_invoice(invoice)
         organization_id = await self._resolve_organization_id(owner_user_id)
         org = await self.db.organizations.find_one({"organization_id": organization_id})
         stripe_account_id = (org or {}).get("stripe_account_id")
@@ -292,7 +298,7 @@ class InvoiceService:
         client = stripe.StripeClient(settings.STRIPE_SECRET_KEY)
         unit_amount = round(invoice["total_amount"] * 100)
         try:
-            price = client.prices.create(
+            price = await asyncio.to_thread(client.prices.create,
                 params={
                     "currency": invoice["currency"].lower(),
                     "unit_amount": unit_amount,
@@ -303,15 +309,18 @@ class InvoiceService:
                 "line_items": [{"price": price.id, "quantity": 1}],
                 "metadata": {"invoice_id": str(invoice["_id"]), "type": "invoice_payment"},
                 "transfer_data": {"destination": stripe_account_id},
+                "payment_method_types": ["card"],
             }
             fee_percent = settings.STRIPE_PLATFORM_FEE_PERCENT
             if fee_percent:
                 link_params["application_fee_amount"] = round(unit_amount * fee_percent / 100)
-            payment_link = client.payment_links.create(params=link_params)
+            payment_link = await asyncio.to_thread(client.payment_links.create, params=link_params)
         except stripe.StripeError as exc:
             raise AppException(status_code=503, code="STRIPE_API_ERROR", message=f"Stripe error creating payment link: {exc.user_message or exc}") from exc
 
         invoice["payment_url"] = payment_link.url
+        invoice["payment_link_amount"] = invoice["total_amount"]
+        invoice["payment_link_currency"] = invoice["currency"]
         invoice["updated_at"] = self._utc_now()
         await self.db.invoices.replace_one({"_id": invoice["_id"]}, invoice)
         return self._serialize_invoice(invoice)
