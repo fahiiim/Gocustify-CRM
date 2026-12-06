@@ -197,9 +197,10 @@ class AppointmentNotifier(ConversationService):
                     "direction": "outbound",
                     "content": text,
                     "automated": True,
+                    "_await_delivery": True,
                 },
             )
-            return message.get("id")
+            return message.get("id") if message.get("status") != "failed" else None
         except Exception:
             logger.warning("Could not queue the %s appointment text", kind, exc_info=True)
             return None
@@ -242,9 +243,10 @@ class AppointmentNotifier(ConversationService):
                     "direction": "outbound",
                     "content": text,
                     "automated": True,
+                    "_await_delivery": True,
                 },
             )
-            return message.get("id")
+            return message.get("id") if message.get("status") != "failed" else None
         except Exception:
             logger.warning("Could not queue the outbound-call follow-up text", exc_info=True)
             return None
