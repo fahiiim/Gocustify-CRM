@@ -437,7 +437,8 @@ class AIPhoneAgent:
         resolved_time: str | None = None
 
         call_log = getattr(self, "call_log", None) or {}
-        raw_log_name = (call_log.get("contact_name") or "").strip()
+        # Caller ID/CRM membership does not verify who picked up an inbound call.
+        raw_log_name = ((call_log.get("contact_name") if self.is_outbound else self.caller_name) or "").strip()
         if raw_log_name and not raw_log_name.endswith(" Contact"):
             resolved_name = raw_log_name
 
@@ -445,7 +446,7 @@ class AIPhoneAgent:
             try:
                 number = self.flow_service._normalize_phone_value(self.caller_phone)
                 team_ids = await self.flow_service._resolve_team_user_ids(self.user_id)
-                if need_name and not resolved_name:
+                if self.is_outbound and need_name and not resolved_name:
                     contact = await self.flow_service.db.contacts.find_one(
                         {"user_id": {"$in": team_ids}, "phone": number}, {"name": 1}
                     )
@@ -508,8 +509,9 @@ class AIPhoneAgent:
         understand their own entry."""
         if not settings_doc.get("language_menu_enabled"):
             return ""
-        # "For English, press 1" in an English greeting offers nothing.
-        options = [o for o in (settings_doc.get("language_menu") or []) if o.get("language") != self.language]
+        # Include the default language too: the caller must hear how to stay in
+        # English as well as how to select Arabic (or another configured option).
+        options = settings_doc.get("language_menu") or []
         return " ".join(
             phrase("language_menu_option", option["language"], digit=option["digit"])
             for option in options
@@ -519,6 +521,8 @@ class AIPhoneAgent:
         """Applies a keypad choice. Returns False for a digit that is not on the menu
         so the webhook can ignore it rather than switching to a random language."""
         settings_doc = self.call_settings or {}
+        if not settings_doc.get("language_menu_enabled"):
+            return False
         for option in settings_doc.get("language_menu") or []:
             if option.get("digit") == str(digit):
                 self.language = option["language"]
@@ -716,8 +720,8 @@ class AIPhoneAgent:
                     user = None
             if user and user.get("organization_id"):
                 org = await self.flow_service.db.organizations.find_one({"organization_id": user["organization_id"]})
-                if org and (org.get("company_name") or org.get("name")):
-                    return (org.get("company_name") or org.get("name")).strip()
+                if org and (org.get("business_name") or org.get("company_name") or org.get("name")):
+                    return (org.get("business_name") or org.get("company_name") or org.get("name")).strip()
         except Exception:
             logger.warning("Call %s: could not look up business name", self.call_id, exc_info=True)
         return None
@@ -763,6 +767,7 @@ class AIPhoneAgent:
                 info["email"] = profile.get("email")
 
             if org:
+                info["website"] = ((org.get("ai_call_settings") or {}).get("website_url") or info["website"])
                 if not info["address_text"]:
                     info["address_text"] = org.get("address") or org.get("office_address")
                 if not info["phone_number"]:
@@ -850,7 +855,7 @@ class AIPhoneAgent:
                 return
 
             self.empty_transcript_streak = 0
-            if not self.language_locked:
+            if not self.language_locked and not (await self._get_call_settings()).get("language_menu_enabled"):
                 self.language = call_phrases.resolve_call_language(detected_language)
                 self.language_locked = True
                 # INFO, not debug: "the AI didn't switch language" is otherwise invisible
@@ -1345,7 +1350,7 @@ class AIPhoneAgent:
         from app.utils.audio import utc_now
         logger.info("Call %s: Saving %d transcript turns...", self.call_id, len(self.transcript_log))
 
-        summary = self.ai_service.summarize_call(self.transcript_log)
+        summary = await asyncio.to_thread(self.ai_service.summarize_call, self.transcript_log)
 
         update_fields: dict = {
             "speaker_segments": self.transcript_log,
