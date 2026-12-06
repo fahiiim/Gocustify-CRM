@@ -23,6 +23,7 @@ from .appointment_notifications import format_when
 from .calendar_service import CalendarService
 from .call_meeting_request_service import CallMeetingRequestService
 from .provider_service import ProviderService
+from .caller_identity import phone_identity_filter
 
 PARTS_OF_DAY = {"morning": (0, 12), "afternoon": (12, 17), "evening": (17, 24)}
 MAX_BOOKING_DAYS_AHEAD = 180
@@ -171,6 +172,7 @@ class AppointmentService(SmartFlowBase):
             "when": format_when(start, hours.get("timezone")),
             "appointment_id": result.get("calendar_event_id"),
             "reason": result.get("integration_failure"),
+            "confirmation_sms_accepted": result.get("confirmation_sms_accepted", False),
         }
 
     async def find_upcoming(self, owner_id: str, phone: str | None) -> dict:
@@ -180,12 +182,13 @@ class AppointmentService(SmartFlowBase):
         team_ids = await self._resolve_team_user_ids(owner_id)
         hours, tz = await self._hours(owner_id)
         now = self.calendar._now(tz).astimezone(timezone.utc).replace(tzinfo=None)
+        identity = await self._caller_event_identity(team_ids, number)
         events = await self.db.calendar_events.find(
-            {"user_id": {"$in": team_ids}, "customer.phone": number, "status": {"$ne": "cancelled"}, "starts_at": {"$gte": now}}
+            {"user_id": {"$in": team_ids}, **identity, "status": {"$nin": ["cancelled", "canceled"]}, "starts_at": {"$gte": now}}
         ).sort("starts_at", 1).to_list(10)
         organization_id = await self._resolve_organization_id(owner_id)
         pending = await self.db.call_meeting_requests.find(
-            {"organization_id": organization_id, "caller_phone": {"$in": [number, phone]}, "status": "pending", "requested_start": {"$gte": now}}
+            {"organization_id": organization_id, **phone_identity_filter(number, "caller_phone"), "status": "pending", "requested_start": {"$gte": now}}
         ).to_list(10)
         return {
             "appointments": [
@@ -202,10 +205,29 @@ class AppointmentService(SmartFlowBase):
             "pending_requests": [format_when(item["requested_start"], hours.get("timezone")) for item in pending],
         }
 
-    async def _remember_language(self, event: dict, language: str | None) -> None:
-        """The customer texts are written in the language the caller spoke on this call."""
-        if language and (event.get("customer") or {}).get("language") != language:
-            await self.db.calendar_events.update_one({"_id": event["_id"]}, {"$set": {"customer.language": language}})
+    async def _caller_event_identity(self, team_ids: list[str], phone: str) -> dict:
+        # Manually booked/imported events can link CRM contacts without a customer
+        # subdocument. Use those links too, within this organization only.
+        contacts = await self.db.contacts.find(
+            {"user_id": {"$in": team_ids}, **phone_identity_filter(phone, "phone", "identities.external_id")},
+            {"_id": 1},
+        ).to_list(100)
+        clauses = list(phone_identity_filter(phone, "customer.phone")["$or"])
+        if contacts:
+            clauses.append({"contact_ids": {"$in": [str(row["_id"]) for row in contacts]}})
+        return {"$or": clauses}
+
+    async def _remember_language(self, event: dict, language: str | None, *, phone: str | None = None, name: str | None = None) -> None:
+        """Retain the confirmed caller's language and missing notification details."""
+        customer = event.get("customer") or {}
+        updates = {}
+        for key, value in (("language", language), ("phone", phone), ("name", name)):
+            if value and (key == "language" or not customer.get(key)):
+                updates[f"customer.{key}"] = value
+                customer[key] = value
+        if updates:
+            await self.db.calendar_events.update_one({"_id": event["_id"]}, {"$set": updates})
+            event["customer"] = customer
 
     async def _callers_event(self, owner_id: str, appointment_id: str, phone: str | None, caller_name: str | None = None) -> dict:
         number = self._normalize_phone_value(phone or "")
@@ -213,7 +235,7 @@ class AppointmentService(SmartFlowBase):
             raise AppException(status_code=404, code="APPOINTMENT_NOT_FOUND", message="No appointment found for this caller.")
         team_ids = await self._resolve_team_user_ids(owner_id)
         event = await self.db.calendar_events.find_one(
-            {"_id": ObjectId(appointment_id), "user_id": {"$in": team_ids}, "customer.phone": number}
+            {"_id": ObjectId(appointment_id), "user_id": {"$in": team_ids}, **await self._caller_event_identity(team_ids, number), "status": {"$nin": ["cancelled", "canceled"]}}
         )
         if not event:
             raise AppException(status_code=404, code="APPOINTMENT_NOT_FOUND", message="No appointment found for this caller.")
@@ -223,6 +245,14 @@ class AppointmentService(SmartFlowBase):
         # about it changes. Nothing on file to check against is not treated as a
         # mismatch, since plenty of older bookings never captured a name.
         stored_name = ((event.get("customer") or {}).get("name") or "").strip()
+        if not stored_name and event.get("contact_ids"):
+            contacts = await self.db.contacts.find({
+                "_id": {"$in": [ObjectId(cid) for cid in event["contact_ids"] if ObjectId.is_valid(cid)]},
+                "user_id": {"$in": team_ids}, **phone_identity_filter(number, "phone", "identities.external_id"),
+            }).to_list(100)
+            named_contacts = [row for row in contacts if (row.get("name") or "").strip()]
+            if named_contacts and not any(self._names_match(caller_name, row["name"]) for row in named_contacts):
+                raise AppException(403, "APPOINTMENT_IDENTITY_NOT_CONFIRMED", "Please confirm the name on this appointment before changing it.")
         if stored_name and not self._names_match(caller_name, stored_name):
             raise AppException(
                 status_code=403,
@@ -234,7 +264,7 @@ class AppointmentService(SmartFlowBase):
     @staticmethod
     def _names_match(given: str | None, stored: str) -> bool:
         def tokens(value: str) -> set[str]:
-            return {token for token in re.sub(r"[^a-z0-9\s]", "", value.lower()).split() if token}
+            return set(re.findall(r"[^\W_]+", value.casefold(), flags=re.UNICODE))
 
         given_tokens = tokens(given or "")
         if not given_tokens:
@@ -261,7 +291,7 @@ class AppointmentService(SmartFlowBase):
             return {"outcome": "not_possible", "reason": exc.message}
         hours, _ = await self._hours(owner_id)
         when = format_when(start, hours.get("timezone"))
-        await self._remember_language(event, language)
+        await self._remember_language(event, language, phone=phone, name=caller_name)
         integration_failure = None
         if capability == "ai_allowed":
             try:
@@ -309,7 +339,7 @@ class AppointmentService(SmartFlowBase):
             return {"outcome": "not_possible", "reason": exc.message}
         hours, _ = await self._hours(owner_id)
         when = format_when(event["starts_at"], hours.get("timezone"))
-        await self._remember_language(event, language)
+        await self._remember_language(event, language, phone=phone, name=caller_name)
         integration_failure = None
         if capability == "ai_allowed":
             try:
