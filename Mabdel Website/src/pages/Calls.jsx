@@ -285,6 +285,17 @@ function CallAnalysisPanel({ call, onClose, onDirectCall, onRequestCallback, onD
               </p>
             </div>
 
+            {call.caller_details && (call.caller_details.purpose || call.caller_details.insurance) && (
+              <div className="rounded-xl border border-[#243041] bg-[#0A1019] p-4 space-y-2">
+                <p className="text-xs font-bold uppercase tracking-wider text-[#9333ea]">{t('calls_caller_details')}</p>
+                {call.caller_details.purpose && <p className="text-sm text-[#A4B0B7]">{t('calls_caller_purpose')}: <span className="text-white">{call.caller_details.purpose}</span></p>}
+                {call.caller_details.insurance && <>
+                  <p className="text-sm text-[#A4B0B7]">{t('calls_caller_insurance')}: <span className="text-white">{[call.caller_details.insurance.carrier, call.caller_details.insurance.plan_type].filter(Boolean).join(' ')}</span></p>
+                  <p className="text-xs text-amber-300">{t('calls_insurance_unverified')}</p>
+                </>}
+              </div>
+            )}
+
             {keyPoints.length > 0 && (
               <div className="rounded-xl border border-[#243041] bg-[#0A1019] p-4">
                 <p className="mb-2 text-xs font-bold uppercase tracking-wider text-[#9333ea]">{t('calls_key_points')}</p>
