@@ -2345,4 +2345,12 @@ export default {
     nav_voice_agent: "Talk to AI",
     dash_operations_active: "Operations Active",
     dash_receptionist_online: "AI Receptionist Online",
+    aiprof_website_label: "Business website or inventory URL",
+    aiprof_website_hint: "Used by your receptionist for website inventory lookup. Vehicle prices and photos must come from your actual listings.",
+    aiprof_default_language: "Starting call language",
+    aiprof_language_choice_hint: "Callers can press a configured key at any point. The call stays in the starting language until they choose a language or explicitly ask to switch.",
+    calls_caller_details: "Caller-reported details",
+    calls_caller_purpose: "Call purpose",
+    calls_caller_insurance: "Insurance carrier and plan",
+    calls_insurance_unverified: "Reported by the caller. Coverage has not been verified.",
 };
