@@ -432,6 +432,8 @@ export default function AIConfigTab() {
         assistant_name: callSettings.assistant_name || null,
         voice_id: callSettings.voice_id || null,
         business_type: callSettings.business_type || null,
+        website_url: callSettings.website_url || null,
+        language: callSettings.language || 'en',
         custom_instructions: callSettings.custom_instructions || null,
         greeting_inbound: callSettings.greeting_inbound || null,
         greeting_outbound: callSettings.greeting_outbound || null,
