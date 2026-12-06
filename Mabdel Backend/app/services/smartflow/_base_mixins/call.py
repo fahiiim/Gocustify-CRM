@@ -40,51 +40,33 @@ class CallMixin:
         return safe
 
     async def _call_contact(self, call: dict) -> dict | None:
-        contact_id = call.get("contact_id")
+        from app.services.ai_phone_agent import other_party_number
+        from app.services.smartflow.caller_identity import phone_identity_filter
+
+        contact_id = call.get("contact_id") or call.get("lead_contact_id")
         user_id = call.get("user_id")
+        if not user_id or user_id == "guest":
+            return None
+        team_ids = await self._resolve_team_user_ids(user_id)
 
         # 1. Lookup by contact_id if present
         if contact_id and ObjectId.is_valid(contact_id):
-            query = {"_id": ObjectId(contact_id)}
-            if user_id:
-                query["user_id"] = user_id
+            query = {"_id": ObjectId(contact_id), "user_id": {"$in": team_ids}}
             contact = await self.db.contacts.find_one(query)
-            if not contact and user_id:
-                contact = await self.db.contacts.find_one({"_id": ObjectId(contact_id)})
             if contact:
                 return self._serialize_contact(contact)
 
         # 2. Reverse phone lookup against contacts collection when contact_id is missing or unresolved
-        phone = (
+        phone = other_party_number(call) if call.get("direction") or call.get("call_type") else (
             call.get("phone_number")
             or call.get("from_number")
             or call.get("caller_number")
             or call.get("to_number")
         )
         if phone:
-            raw = str(phone).strip()
-            digits = "".join(c for c in raw if c.isdigit())
-            variants = {raw}
-            if raw.startswith("+"):
-                variants.add(raw[1:])
-            else:
-                variants.add(f"+{raw}")
-            if digits:
-                variants.add(digits)
-                if len(digits) == 10:
-                    variants.add(f"+1{digits}")
-                    variants.add(f"1{digits}")
-                elif len(digits) == 11 and digits.startswith("1"):
-                    variants.add(digits[1:])
-                    variants.add(f"+{digits}")
-
-            phone_filter = {"phone": {"$in": list(variants)}}
-            if user_id:
-                contact = await self.db.contacts.find_one(
-                    {"user_id": user_id, **phone_filter}
-                ) or await self.db.contacts.find_one(phone_filter)
-            else:
-                contact = await self.db.contacts.find_one(phone_filter)
+            contact = await self.db.contacts.find_one({
+                "user_id": {"$in": team_ids}, **phone_identity_filter(phone, "phone", "identities.external_id"),
+            })
 
             if contact:
                 return self._serialize_contact(contact)
