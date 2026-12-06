@@ -1,11 +1,23 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 
 import pytest
 
 from app.core.exceptions import AppException
 from app.services.smartflow.caldav_service import CalDAVService, _assert_safe_caldav_destination
+
+
+@pytest.fixture(autouse=True)
+def deterministic_dns(monkeypatch):
+    """Exercise destination validation without depending on public DNS."""
+    def getaddrinfo(host, port, *args, **kwargs):
+        address = "127.0.0.1" if host == "localhost" else host
+        if host == "caldav.icloud.com":
+            address = "17.248.165.76"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port or 0))]
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
 
 # Regression for B04: CalDAV discovery accepted any server_url, followed any
 # redirect, and fetched any href the remote server's own response pointed at -
