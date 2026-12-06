@@ -510,9 +510,13 @@ export default function AIReceptionist() {
     setErrorMessage('');
     try {
       const payload = {
-        assistant_name: callSettings?.assistant_name || 'Sarah',
+        assistant_name: callSettings?.assistant_name?.trim() || null,
         voice_id: callSettings?.voice_id || 'female_warm',
         business_type: selectedIndustry,
+        website_url: callSettings?.website_url || activeBusinessWebsite || null,
+        language: callSettings?.language || 'en',
+        language_menu_enabled: Boolean(callSettings?.language_menu_enabled),
+        language_menu: callSettings?.language_menu || [],
         greeting_inbound: callSettings?.greeting_inbound || '',
         greeting_outbound: callSettings?.greeting_outbound || '',
         closing_message: callSettings?.closing_message || 'Thank you for calling. Have a wonderful day!',
@@ -567,6 +571,7 @@ export default function AIReceptionist() {
 
       await Promise.all([
         smartflowApi.updateBusinessProfile(profilePayload),
+        smartflowApi.updateAICallSettings({ website_url: profilePayload.website }),
         smartflowApi.updateBusinessHours(hoursPayload).catch(() => null),
       ]);
 
@@ -586,6 +591,7 @@ export default function AIReceptionist() {
         if (!prev) return prev;
         return {
           ...prev,
+          website_url: profilePayload.website,
           greeting_inbound: prev.greeting_inbound ? prev.greeting_inbound.replace(activeBusinessName, newName) : prev.greeting_inbound,
           greeting_outbound: prev.greeting_outbound ? prev.greeting_outbound.replace(activeBusinessName, newName) : prev.greeting_outbound,
         };
