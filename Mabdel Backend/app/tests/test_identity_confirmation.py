@@ -82,6 +82,9 @@ def test_an_appointment_with_no_name_on_file_skips_the_check(client, mock_db, mo
     from bson import ObjectId
 
     asyncio.run(mock_db.calendar_events.update_one({"_id": ObjectId(booked["appointment_id"])}, {"$set": {"customer.name": ""}}))
+    # A linked CRM contact also provides a name to check. Clear both sources to
+    # represent the genuinely nameless legacy record this case exercises.
+    asyncio.run(mock_db.contacts.update_many({"user_id": owner_id}, {"$set": {"name": ""}}))
 
     result = asyncio.run(service.cancel(owner_id, appointment_id=booked["appointment_id"], phone=CALLER))
 
