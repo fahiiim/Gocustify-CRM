@@ -196,7 +196,7 @@ def test_payment_link_and_webhook_marks_invoice_paid(client, mock_db, monkeypatc
         "/api/v1/dashboard/webhooks/stripe",
         json={
             "type": "checkout.session.completed",
-            "data": {"object": {"metadata": {"invoice_id": invoice_id, "type": "invoice_payment"}}},
+            "data": {"object": {"payment_status": "paid", "metadata": {"invoice_id": invoice_id, "type": "invoice_payment"}}},
         },
     )
     assert webhook_response.status_code == 200, webhook_response.text
@@ -255,7 +255,7 @@ def test_payment_link_webhook_works_with_a_real_stripe_signature(client, mock_db
     payload = json.dumps(
         {
             "type": "checkout.session.completed",
-            "data": {"object": {"metadata": {"invoice_id": invoice_id, "type": "invoice_payment"}}},
+            "data": {"object": {"payment_status": "paid", "metadata": {"invoice_id": invoice_id, "type": "invoice_payment"}}},
         }
     ).encode()
     timestamp = int(time.time())
