@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 
 DISPOSITIONS_BY_TOOL = {
     "book_appointment": "booked",
+    "schedule_test_drive": "booked",
     "reschedule_appointment": "rescheduled",
     "cancel_appointment": "cancelled",
     "confirm_appointment": "confirmed",
@@ -69,12 +70,12 @@ def _derive_call_disposition(ai_actions: list[dict] | None) -> str:
         result = action.get("result") or {}
         if tool == "confirm_appointment" and not result.get("confirmed"):
             continue
-        if tool in ("book_appointment", "reschedule_appointment", "cancel_appointment"):
+        if tool in ("book_appointment", "reschedule_appointment", "cancel_appointment", "schedule_test_drive"):
             outcome = result.get("outcome")
             if outcome in ("pending", "pending_cancellation"):
                 achieved.add("pending_approval")
                 continue
-            if outcome not in ("booked", "rescheduled", "cancelled"):
+            if outcome not in ("booked", "rescheduled", "cancelled", "test_drive_scheduled"):
                 continue
         elif tool == "transfer_to_human" and not result.get("transferred"):
             continue
@@ -248,7 +249,11 @@ TOOLS: list[dict] = [
             "type": "object",
             "properties": {
                 "phone": {"type": "string", "description": "The caller's phone number to look up their invoice. Defaults to the number they're calling from."},
+                "caller_name": {"type": "string", "description": "The billing name the caller just confirmed."},
+                "caller_confirmed": {"type": "boolean", "description": "True only after explicit agreement to receive the secure link."},
+                "invoice_id": {"type": "string", "description": "The invoice selected from find_open_invoices when more than one balance matches."},
             },
+            "required": ["caller_name", "caller_confirmed"],
         },
     },
     {
@@ -345,6 +350,18 @@ TOOLS.append({
         "required": ["vehicle_query", "date", "time", "caller_name", "caller_confirmed"],
     },
 })
+
+TOOLS.extend([
+    {"type": "function", "name": "find_open_invoices", "description": "Look up actual outstanding invoices for the caller after they state their billing name. Never invent prices or combine currencies.",
+     "parameters": {"type": "object", "properties": {"caller_name": {"type": "string"}, "phone": {"type": "string"}}, "required": ["caller_name"]}},
+    {"type": "function", "name": "set_call_language",
+     "description": "Switch languages only when the caller explicitly requests it. Names, accents, noise and quoted foreign words are not a request.",
+     "parameters": {"type": "object", "properties": {"language": LANGUAGE_PROPERTY, "caller_requested": {"type": "boolean"}}, "required": ["language", "caller_requested"]}},
+    {"type": "function", "name": "record_caller_details",
+     "description": "Save the call purpose and insurance carrier/plan type exactly as the caller reports them (e.g. MetLife PPO). This records a caller statement, not verified coverage. Use when insurance or purpose is supplied so staff can review it.",
+     "parameters": {"type": "object", "properties": {
+         "purpose": {"type": "string"}, "insurance_carrier": {"type": "string"}, "insurance_plan_type": {"type": "string"}}, "required": []}},
+])
 
 
 def _email_or_none(value: str | None) -> str | None:
@@ -443,6 +460,8 @@ class RealtimeReceptionist(AIPhoneAgent):
         self._booked_slots_in_call: dict[tuple[str, str], dict] = {}
         self._org_id_cache: str | None = None
         self._org_id_resolved: bool = False
+        self.caller_details: dict = dict(self.call_log.get("caller_details") or {})
+        self.media_to_first_audio_ms: int | None = None
 
     # ── state the classic media loop also reads ───────────────────────────────
     @property
@@ -539,6 +558,7 @@ class RealtimeReceptionist(AIPhoneAgent):
         except Exception:
             now_local = datetime.now(timezone.utc)
         assistant_name = call_settings.get("assistant_name")
+        voice = self.ai_service._resolve_voice_preset(call_settings.get("voice_id"))
         who = (
             f'You are {assistant_name + ", " if assistant_name else ""}the virtual receptionist answering the phone for "{self.business_name}". '
             "Introduce yourself as a virtual receptionist. You work for this business; never pretend to be human."
@@ -710,8 +730,12 @@ class RealtimeReceptionist(AIPhoneAgent):
         else:
             direction = "\nThis is an incoming call.\n"
         language_line = (
-            "" if self.language == call_phrases.DEFAULT_LANGUAGE and not self.language_locked
-            else f"Speak in the language with ISO code \"{self.language}\" unless the caller switches.\n"
+            f'Call language is "{self.language}". Stay in this language until a configured keypad choice or an explicit caller request to set_call_language. '
+            "Never change language because of a name, accent, brief foreign phrase, or the language parameter of another tool.\n"
+            f"Your configured voice is {voice['gender']}. Use matching self-reference in Arabic: "
+            + ("أنا المساعد الافتراضي" if voice['gender'] == 'male' else "أنا المساعدة الافتراضية" if voice['gender'] == 'female' else "أنا نظام الاستقبال الافتراضي")
+            + ". Use only the configured assistant name, exactly as written; never invent or translate a name. "
+            "If no assistant name is configured, identify yourself only as this business's virtual receptionist.\n"
         )
 
         dealership_block = ""
@@ -722,7 +746,7 @@ class RealtimeReceptionist(AIPhoneAgent):
                 "1. Call lookup_vehicle_inventory with their requested car model/year to check lot stock, price, and specs.\n"
                 "2. Share the availability, exact price, and mileage with the caller.\n"
                 "3. Proactively offer to schedule a test drive. When they choose a day and time, call schedule_test_drive.\n"
-                "4. Inform the caller that an MMS confirmation with the car photo and price has been dispatched to their phone, and remind them to bring their driver's license.\n"
+                "4. Describe the confirmation as sent only if schedule_test_drive returns mms_dispatched=true. If messaging fails, explain the booking succeeded but the message failed. Never substitute sample vehicles, prices or stock images for actual listings.\n"
             )
 
         sections = [
@@ -740,23 +764,25 @@ class RealtimeReceptionist(AIPhoneAgent):
             dealership_block,
             "\nHOW TO BEHAVE:\n"
             "- Sound like a warm, capable person at the front desk: short spoken sentences, one question at a time, natural acknowledgements. Never read lists or long menus.\n"
-            "- Answer in the caller's language. Reply in one to three sentences unless they ask for detail.\n"
+            "- Follow the call-language rule below. Reply in one to three sentences unless they ask for detail.\n"
             "- You can book, move and cancel appointments yourself with the tools. Always check_availability before offering times and offer at most two or three options. "
             "Read back both the caller's full name (spelling it back to verify if uncertain) and the chosen day and time, and get a clear yes before booking, moving or cancelling.\n"
             f"{ask_provider_line}"
             "- To move or cancel, first use find_my_appointments; you may only change appointments it returns for this caller.\n"
-            "- If a tool says the result is pending, tell them the team will confirm by text message. After booking, moving or cancelling, tell them they will get a text confirmation.\n"
+            "- An appointment change and its SMS are separate results. A pending booking awaits team review; never say it is confirmed. Never claim a text arrived or promise one unless a message result confirms provider acceptance.\n"
             "- If you do not know something, say so honestly and offer take_message or transfer_to_human. Never guess.\n"
             "- Missing, conflicting, outdated or uncertain business facts are not confirmed information. Do not choose a convenient answer; offer team verification.\n"
             "- If booking, moving or cancelling comes back unavailable or not possible, say so plainly and offer other times with check_availability.\n"
             "- Pass the language field (the language the caller is speaking) when you book, move or cancel, so the confirmation text matches.\n"
             "- Before calling transfer_to_human, tell the caller you are connecting them to a person.\n"
             "- Introduce yourself as the virtual receptionist. Listen first: do not require a name for general questions.\n"
+            "- A matching CRM phone number is not proof of identity, patient registration or insurance coverage. Ask the caller's name before using a stored name. Distinguish missing insurance information from not having a customer record.\n"
+            "- Save the caller's purpose and any insurance carrier/plan category with record_caller_details, retaining their exact statement (for example MetLife PPO) without calling it verified coverage.\n"
             "- Use create_business_request for explicit callback, quote, service ticket, task or workflow requests. State that it was saved for team follow-up, not fulfilled.\n"
             "- If an action says REQUIRES_HUMAN, PERMISSION_DENIED, failed, or timed out, never claim success. Offer an allowed alternative.\n"
             "- If a caller who is not an existing customer is asking about a new product or service, capture_lead once you have their name, "
             "phone and what they're interested in.\n"
-            "- If a caller wants to pay a bill, offer to text them a secure payment link with send_payment_link; never take card details by voice.\n"
+            "- If a caller wants to pay a bill or service, ask their billing name and use find_open_invoices for the actual balance. Read its currency and amount, ask which invoice if needed, and get agreement before send_payment_link. With no issued invoice, save a billing request for the team; never invent a charge or take card details by voice.\n"
             "- When the caller is done, say a short goodbye in that same turn, then call end_call.\n",
         ]
         if call_settings.get("custom_instructions"):
@@ -845,7 +871,8 @@ class RealtimeReceptionist(AIPhoneAgent):
 
             number = self.flow_service._normalize_phone_value(self.caller_phone)
             team_ids = await self.flow_service._resolve_team_user_ids(self.user_id)
-            contact = await self.flow_service.db.contacts.find_one({"user_id": {"$in": team_ids}, "phone": number}, {"name": 1})
+            from app.services.smartflow.caller_identity import phone_identity_filter
+            contact = await self.flow_service.db.contacts.find_one({"user_id": {"$in": team_ids}, **phone_identity_filter(number, "phone", "identities.external_id")}, {"name": 1})
             upcoming = await AppointmentService(self.flow_service.db).find_upcoming(self.user_id, number)
         except Exception:
             logger.warning("Call %s: caller lookup failed", self.call_id, exc_info=True)
@@ -853,7 +880,7 @@ class RealtimeReceptionist(AIPhoneAgent):
         lines = []
         name = (contact or {}).get("name")
         if name and not name.endswith(" Contact"):
-            lines.append(f"The caller's number belongs to a known customer: {name}. Confirm it is them before using their name.")
+            lines.append("A CRM contact matches the caller's number. Ask them to state their name; this match does not verify identity, patient registration or insurance coverage.")
         if upcoming["appointments"]:
             lines.append("Their upcoming appointments: " + "; ".join(item["when"] for item in upcoming["appointments"]) + ".")
         return ("\nCALLER:\n" + "\n".join(lines) + "\n") if lines else ""
@@ -870,7 +897,7 @@ class RealtimeReceptionist(AIPhoneAgent):
         self.call_started_at = self.last_activity = time.monotonic()
         self.reader_task = asyncio.create_task(self._read_openai())
         self.watch_task = asyncio.create_task(self._watch_call())
-        await self._say_greeting()
+        await self._say_greeting(use_custom=not self.language_menu_answered)
 
     async def _say_greeting(self, *, use_custom: bool = True) -> None:
         text = await self._compose_greeting_text(use_custom=use_custom)
@@ -991,6 +1018,10 @@ class RealtimeReceptionist(AIPhoneAgent):
             if not delta:
                 return
             now = time.monotonic()
+            if self.media_to_first_audio_ms is None:
+                self.media_to_first_audio_ms = max(0, round((now - self.call_started_at) * 1000))
+                logger.info("Call %s: media-to-first-AI-audio latency %d ms", self.call_id, self.media_to_first_audio_ms)
+                self._spawn(self._save_progress())
             if event.get("item_id") != self.assistant_item_id:
                 self.assistant_item_id = event.get("item_id")
                 self.audio_first_sent_at = now
@@ -1198,7 +1229,14 @@ class RealtimeReceptionist(AIPhoneAgent):
                 logger.exception("Call %s: tool %s failed", self.call_id, name)
                 result = {"error": "That did not work. Apologise and offer to take a message for the team.", "status": "ACTION_FAILED"}
         if isinstance(result, dict) and "status" not in result and "transferred" not in result:
-            result["status"] = "ACTION_FAILED" if result.get("error") else "ACTION_SUCCESS"
+            failed = bool(result.get("error")) or any(result.get(key) is False for key in ("saved", "sent", "confirmed"))
+            outcome = result.get("outcome")
+            if outcome in {"pending", "pending_cancellation"}:
+                result["status"] = "REQUIRES_HUMAN"
+            elif outcome == "confirmation_required":
+                result["status"] = "REQUIRES_CALLER_CONFIRMATION"
+            else:
+                result["status"] = "ACTION_FAILED" if failed or outcome in {"not_possible", "unavailable", "conflict", "not_found", "booking_failed", "disabled"} else "ACTION_SUCCESS"
         self.ai_actions.append({"tool": name, "arguments": args, "result": result, "at": utc_now().isoformat()})
         await self._save_progress()
         return result
@@ -1218,6 +1256,8 @@ class RealtimeReceptionist(AIPhoneAgent):
             "confirm_appointment": "access_account_information",
             "schedule_test_drive": "book_appointment",
             "lookup_vehicle_inventory": "provide_pricing",
+            "record_caller_details": "take_message",
+            "find_open_invoices": "access_account_information",
         }.get(name)
         if name == "create_business_request":
             capability = {"task": "create_task", "service_ticket": "create_service_ticket", "quote": "provide_quote",
@@ -1308,10 +1348,10 @@ class RealtimeReceptionist(AIPhoneAgent):
         from app.services.smartflow.dealership_service import DealershipService
         org_id = await self.flow_service._resolve_organization_id(self.user_id) if (self.user_id and self.user_id != "guest") else None
         call_settings = await self._get_call_settings()
-        website_url = call_settings.get("website_url")
+        website_url = call_settings.get("website_url") or (await self._get_business_info()).get("website")
         service = DealershipService(self.flow_service.db if self.flow_service else None)
         vehicles = await service.search_inventory(query, organization_id=org_id, website_url=website_url)
-        return {"matching_vehicles": vehicles, "count": len(vehicles)}
+        return {"matching_vehicles": vehicles, "count": len(vehicles), "note": "Only these verified listing details may be quoted. No match means availability is unverified; offer sales follow-up."}
 
     async def _tool_schedule_test_drive(
         self,
@@ -1326,11 +1366,13 @@ class RealtimeReceptionist(AIPhoneAgent):
             return {"outcome": "confirmation_required", "status": "REQUIRES_CALLER_CONFIRMATION"}
         from app.services.smartflow.dealership_service import DealershipService
         settings_data = await self._get_call_settings()
-        business_name = settings_data.get("business_name") or "Dealership"
-        dealership_phone = settings_data.get("transfer_number") or settings_data.get("phone_number")
+        business_name = await self._get_business_name() or "Dealership"
+        dealership_phone = await self.flow_service._resolve_org_sms_from_number(self.user_id)
         phone_to_use = caller_phone or self.caller_phone
         service = DealershipService(self.flow_service.db if self.flow_service else None)
-        vehicles = await service.search_inventory(vehicle_query)
+        organization_id = await self.flow_service._resolve_organization_id(self.user_id)
+        website_url = settings_data.get("website_url") or (await self._get_business_info()).get("website")
+        vehicles = await service.search_inventory(vehicle_query, organization_id=organization_id, website_url=website_url)
         if not vehicles:
             return {
                 "outcome": "not_found",
@@ -1339,17 +1381,22 @@ class RealtimeReceptionist(AIPhoneAgent):
                 "note": "Tell the caller the vehicle is not in inventory and offer to have the sales desk follow up.",
             }
         chosen_vehicle = vehicles[0]
-
+        providers = self._appointments().providers
+        sales_desk = await providers.resolve_provider_by_name(self.user_id, "Sales Desk")
+        test_drive = await providers.resolve_appointment_type_by_name(self.user_id, "Test Drive")
         booking_result = await self._tool_book_appointment(
             date=date,
             time=time,
             first_name=caller_name,
             last_name="",
             phone=phone_to_use,
-            provider="Sales Desk",
-            appointment_type="Test Drive",
+            provider=sales_desk["name"] if sales_desk else None,
+            appointment_type=test_drive["name"] if test_drive else None,
             caller_confirmed=True,
         )
+        if booking_result.get("outcome") == "pending":
+            return {"outcome": "pending", "status": "REQUIRES_HUMAN", "appointment": booking_result,
+                "mms_dispatched": False, "note": "The test-drive request is saved for team approval. Do not say it is booked or send a confirmed vehicle message."}
         if booking_result.get("outcome") != "booked":
             return {
                 "outcome": "booking_failed",
@@ -1361,7 +1408,7 @@ class RealtimeReceptionist(AIPhoneAgent):
         res = await service.confirm_test_drive(
             user_id=self.user_id,
             customer_name=caller_name,
-            customer_phone=phone_to_use or "+15551234567",
+            customer_phone=phone_to_use or "",
             date_str=date,
             time_str=time,
             vehicle=chosen_vehicle,
@@ -1375,17 +1422,34 @@ class RealtimeReceptionist(AIPhoneAgent):
             "vehicle": res.get("vehicle"),
             "price": res.get("price"),
             "mms_dispatched": res.get("mms_dispatched"),
-            "note": "Test drive booked and MMS confirmation dispatched with vehicle photo and pricing.",
+            "delivery_error": res.get("delivery_error"),
+            "note": "Test drive booked. Vehicle confirmation accepted by the sending provider; delivery is not guaranteed." if res.get("mms_dispatched") else "Test drive booked, but the vehicle confirmation was not sent. Explain this and offer team follow-up.",
         }
 
     def _adopt_language(self, language: str | None) -> str:
-        """The realtime model hears the caller; Whisper-style detection does not run
-        here, so the model tells us which language the call is in."""
-        code = (language or "").strip().lower()
-        if code in call_phrases.SUPPORTED_LANGUAGES:
-            self.language = code
-            self.language_locked = True
+        """A booking's language hint cannot silently switch the live conversation."""
         return self.language
+
+    async def _tool_set_call_language(self, language: str, caller_requested: bool) -> dict:
+        if caller_requested is not True or language not in call_phrases.SUPPORTED_LANGUAGES:
+            return {"error": "Keep the current language until the caller explicitly requests a supported language."}
+        self.language = language
+        self.language_locked = True
+        self.language_menu_answered = True
+        await self._send_openai({"type": "session.update", "session": {"type": "realtime", "instructions": await self.build_instructions()}})
+        return {"language": language, "note": "Continue in the requested language."}
+
+    async def _tool_record_caller_details(self, purpose: str | None = None, insurance_carrier: str | None = None, insurance_plan_type: str | None = None) -> dict:
+        if purpose and purpose.strip():
+            self.caller_details["purpose"] = purpose.strip()[:1000]
+        if insurance_carrier or insurance_plan_type:
+            insurance = self.caller_details.setdefault("insurance", {})
+            for key, value in (("carrier", insurance_carrier), ("plan_type", insurance_plan_type)):
+                if value and value.strip():
+                    insurance[key] = value.strip()[:100]
+            insurance["verification_status"] = "caller_reported"
+        saved = self.is_simulation or bool(await self._persist_progress())
+        return {"saved": saved, "note": "Caller-reported details saved for staff review; coverage has not been verified." if saved else "Details could not be saved. Do not claim success; offer team follow-up."}
 
     async def _capability(self, name: str) -> str:
         """The effective hard-permission state for one of the AI's own capabilities
@@ -1659,7 +1723,35 @@ class RealtimeReceptionist(AIPhoneAgent):
             return {"saved": False, "note": "The lead could not be saved. Offer to take a message if allowed."}
         return {"saved": True, "note": "Tell the caller their information has been noted and the team will follow up."}
 
-    async def _tool_send_payment_link(self, phone: str | None = None) -> dict:
+    async def _find_open_invoices(self, phone: str | None, caller_name: str | None) -> list[dict]:
+        from app.services.smartflow.caller_identity import phone_identity_filter
+        number = phone or self.caller_phone
+        if not number or not caller_name:
+            return []
+        team_ids = await self.flow_service._resolve_team_user_ids(self.user_id)
+        contacts = await self.flow_service.db.contacts.find({
+            "user_id": {"$in": team_ids}, **phone_identity_filter(number, "phone", "identities.external_id"),
+        }).to_list(100)
+        matches = [phone_identity_filter(number, "client_phone")]
+        for contact in contacts:
+            if contact.get("email"):
+                matches.append({"client_email": {"$regex": "^" + re.escape(contact["email"]) + "$", "$options": "i"}})
+        invoices = await self.flow_service.db.invoices.find({
+            "owner_user_id": {"$in": team_ids}, "status": {"$in": ["sent", "viewed", "overdue"]},
+            "total_amount": {"$gt": 0}, "$or": matches,
+        }).sort("created_at", -1).to_list(100)
+        return [row for row in invoices if self._appointments()._names_match(caller_name, row.get("client_name") or "")]
+
+    async def _tool_find_open_invoices(self, caller_name: str, phone: str | None = None) -> dict:
+        invoices = await self._find_open_invoices(phone, caller_name)
+        return {"invoices": [{"invoice_id": str(row["_id"]), "invoice_number": row["invoice_number"],
+            "amount": row["total_amount"], "currency": row["currency"]} for row in invoices],
+            "note": "Only state these recorded balances. If none match, offer billing follow-up; never invent a service charge."}
+
+    async def _tool_send_payment_link(self, phone: str | None = None, caller_name: str | None = None,
+                                      caller_confirmed: bool = False, invoice_id: str | None = None) -> dict:
+        if caller_confirmed is not True or not caller_name:
+            return {"sent": False, "note": "Confirm the caller's booking/billing name and get explicit agreement to send a payment link first."}
         not_found = {"sent": False, "note": "Tell the caller you don't see an open balance on file; offer take_message so the team can check."}
         if self.user_id == "guest" or await self._capability("send_payment_link") == "disabled":
             return not_found
@@ -1669,27 +1761,17 @@ class RealtimeReceptionist(AIPhoneAgent):
             from app.services.smartflow.appointment_notifications import (
                 AppointmentNotifier,
             )
-            from app.utils.helpers import resolve_team_user_ids
-
+            if (await self._get_call_settings()).get("payments_config", {}).get("send_payment_link") is False:
+                return {"sent": False, "note": "The business has disabled payment links. Offer billing follow-up."}
             number = self.flow_service._normalize_phone_value(phone or self.caller_phone or "")
-            team_ids = await self.flow_service._resolve_team_user_ids(self.user_id)
-            contact = await self.flow_service.db.contacts.find_one({"user_id": {"$in": team_ids}, "phone": number}) if number else None
-            email = (contact or {}).get("email")
-
-            owner_ids = await resolve_team_user_ids(self.flow_service.db, self.user_id)
-            matches: list[dict] = []
-            if number:
-                matches.append({"client_phone": number})
-            if email:
-                matches.append({"client_email": email})
-            if not matches:
+            invoices = await self._find_open_invoices(number, caller_name)
+            if invoice_id:
+                invoices = [row for row in invoices if str(row["_id"]) == invoice_id]
+            if not invoices or not number:
                 return not_found
-            invoice = await self.flow_service.db.invoices.find_one(
-                {"owner_user_id": {"$in": owner_ids}, "status": {"$in": ["sent", "viewed", "overdue"]}, "$or": matches},
-                sort=[("created_at", -1)],
-            )
-            if not invoice:
-                return not_found
+            if len(invoices) > 1:
+                return {"sent": False, "note": "More than one open invoice matches. Use find_open_invoices and ask which invoice to pay before sending a link."}
+            invoice = invoices[0]
 
             try:
                 response = await InvoiceService(self.flow_service.db).create_payment_link(self.user_id, str(invoice["_id"]))
@@ -1700,29 +1782,35 @@ class RealtimeReceptionist(AIPhoneAgent):
             business_name = (await self.flow_service.db.organizations.find_one(
                 {"organization_id": await self.flow_service._resolve_organization_id(self.user_id)}
             ) or {}).get("business_name") or "Our business"
-            sms_text = f"{business_name}: here's your secure payment link for invoice {response.invoice_number} (${response.total_amount:.2f}): {response.payment_url}"
+            if not response.payment_url:
+                return {"sent": False, "note": "A payment link could not be created. Offer billing follow-up."}
+            sms_text = f"{business_name}: here's your secure payment link for invoice {response.invoice_number} ({response.currency} {response.total_amount:.2f}): {response.payment_url}"
             if number:
-                from_number = await self.flow_service._resolve_org_sms_from_number(self.user_id)
-                await self.call_control.send_sms(to_number=number, message=sms_text, from_number=from_number)
                 notifier = AppointmentNotifier(self.flow_service.db)
                 organization_id = await self.flow_service._resolve_organization_id(self.user_id)
-                conversation_id, contact_id = await notifier._sms_thread(self.user_id, organization_id, number, None, platform="ai_receptionist")
-                await self.flow_service.create_message(
+                conversation_id, contact_id = await notifier._sms_thread(self.user_id, organization_id, number, caller_name)
+                message = await self.flow_service.create_message(
                     self.user_id,
                     {
                         "conversation_id": conversation_id,
                         "contact_id": contact_id,
-                        "platform": "ai_receptionist",
-                        "direction": "inbound",
+                        "platform": "sms",
+                        "direction": "outbound",
                         "content": sms_text[:1000],
+                        "automated": True,
+                        "_await_delivery": True,
                         "provider_message_id": None,
                     },
                 )
+                if message.get("status") == "failed":
+                    return {"sent": False, "message_id": message.get("id"), "note": "The payment-link text could not be sent. Offer billing follow-up.", "delivery_error": message.get("delivery_error")}
             return {
                 "sent": True,
                 "amount": response.total_amount,
+                "currency": response.currency,
+                "message_id": message.get("id"),
                 "invoice_number": response.invoice_number,
-                "note": "Tell the caller you just texted them a secure payment link.",
+                "note": "The sending provider accepted the payment-link text. Do not guarantee carrier delivery or say the invoice is already paid.",
             }
         except Exception:
             logger.warning("Call %s: could not send a payment link", self.call_id, exc_info=True)
@@ -2003,7 +2091,7 @@ class RealtimeReceptionist(AIPhoneAgent):
 
     async def _sim_lookup_vehicle_inventory(self, query: str) -> dict:
         from app.services.smartflow.dealership_service import DealershipService
-        service = DealershipService(None)
+        service = DealershipService(None, simulation=True)
         vehicles = await service.search_inventory(query)
         return {"matching_vehicles": vehicles, "count": len(vehicles), "test_mode": "dry-run vehicle lookup"}
 
@@ -2017,7 +2105,7 @@ class RealtimeReceptionist(AIPhoneAgent):
         caller_confirmed: bool = False,
     ) -> dict:
         from app.services.smartflow.dealership_service import DealershipService
-        service = DealershipService(None)
+        service = DealershipService(None, simulation=True)
         vehicles = await service.search_inventory(vehicle_query)
         chosen = vehicles[0] if vehicles else {"year": 2024, "make": "Toyota", "model": "Corolla", "price": 8990}
         price_str = f"${chosen.get('price'):,}" if isinstance(chosen.get("price"), (int, float)) else str(chosen.get("price"))
@@ -2078,21 +2166,24 @@ class RealtimeReceptionist(AIPhoneAgent):
             # failure (which would invite the model to repeat that action).
             logger.warning("Call %s: progress could not be saved", self.call_id, exc_info=True)
 
-    async def _persist_progress(self) -> None:
+    async def _persist_progress(self) -> bool:
         if self.is_simulation or not self.user_id or getattr(self, "is_approval_replay", False):
-            return
-        await self.flow_service.db.call_logs.update_one(
+            return False
+        result = await self.flow_service.db.call_logs.update_one(
             {"twilio_call_sid": self.call_id},
             {"$set": {
                 "speaker_segments": self.transcript_log,
                 "captured_requests": self.captured_requests,
                 "ai_actions": self.ai_actions,
+                "caller_details": self.caller_details,
+                "media_to_first_audio_ms": self.media_to_first_audio_ms,
                 "disposition": _derive_call_disposition(self.ai_actions),
                 "ai_ready": True,
                 "voice_engine": "realtime",
                 "updated_at": utc_now(),
             }},
         )
+        return bool(result.matched_count)
 
     async def close(self) -> None:
         self.closed = True
