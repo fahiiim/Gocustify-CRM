@@ -50,13 +50,13 @@ def test_greeting_ends_by_offering_the_other_language(mock_db, monkeypatch):
     assert greeting.index(phrase("recording_disclosure", "en")) < greeting.index(offer)
 
 
-def test_greeting_does_not_offer_the_language_it_is_already_speaking(mock_db, monkeypatch):
+def test_greeting_offers_the_default_language_as_an_explicit_choice(mock_db, monkeypatch):
     spoken: list[str] = []
     install_fake_streaming_tts(monkeypatch, on_call=lambda text, voice_id: spoken.append(text))
 
     asyncio.run(_menu_agent(mock_db).greet(lambda _m: asyncio.sleep(0)))
 
-    assert phrase("language_menu_option", "en", digit="1") not in " ".join(spoken)
+    assert phrase("language_menu_option", "en", digit="1") in " ".join(spoken)
 
 
 def test_outbound_calls_offer_the_language_too(mock_db, monkeypatch):
