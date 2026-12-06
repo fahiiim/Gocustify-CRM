@@ -7,6 +7,8 @@ from functools import partial
 
 import telnyx
 from motor.motor_asyncio import AsyncIOMotorDatabase
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from app.core.config import settings
 from app.core.crypto import decrypt_value, encrypt_value
@@ -92,7 +94,7 @@ def _provision_sync(organization_id: str, country: str) -> dict:
             customer_reference=f"mabdel-org-{organization_id}",
         )
     except telnyx.TelnyxError as exc:
-        _telnyx_raise(exc, "number order")
+        raise AppException(503, "PROVISIONING_UNCERTAIN", "The number order could not be confirmed. Reconcile this order in Telnyx before retrying.") from exc
 
     order_data = order.data
     order_id = order_data.id if order_data else None
@@ -162,27 +164,40 @@ class TelnyxProvisioningService:
 
     async def provision_organization(self, organization_id: str, requested_by_user_id: str) -> dict:
         org = await self.db.organizations.find_one({"organization_id": organization_id})
-        if org and org.get("telnyx_setup_status") == "active":
+        if org and (org.get("telnyx_setup_status") == "active" or org.get("telnyx_phone_number")):
             return self._status_payload(org)
-
-        await self.db.organizations.update_one(
-            {"organization_id": organization_id},
-            {
-                "$set": {"telnyx_setup_status": "provisioning", "updated_at": _utc_now()},
-                "$setOnInsert": {"organization_id": organization_id, "created_at": _utc_now()},
-            },
-            upsert=True,
-        )
+        # An atomic claim prevents double-clicks, concurrent webhooks, and another
+        # process from buying a second number before the first order is saved.
+        # An interrupted/uncertain order stays provisioning for manual reconciliation;
+        # automatically retrying a paid order could charge for another number.
+        try:
+            claimed = await self.db.organizations.find_one_and_update(
+                {"organization_id": organization_id,
+                 "telnyx_setup_status": {"$nin": ["active", "provisioning"]},
+                 "telnyx_phone_number": {"$in": [None, ""]}},
+                {"$set": {"telnyx_setup_status": "provisioning", "updated_at": _utc_now()},
+                 "$setOnInsert": {"organization_id": organization_id, "created_at": _utc_now()}},
+                upsert=True, return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError:
+            claimed = None
+        if not claimed:
+            current = await self.db.organizations.find_one({"organization_id": organization_id})
+            if current and current.get("telnyx_phone_number"):
+                return self._status_payload(current)
+            raise AppException(409, "PROVISIONING_IN_PROGRESS", "A number order is already in progress. Check its status before trying again.")
 
         country = settings.TELNYX_NUMBER_COUNTRY
         loop = asyncio.get_event_loop()
         try:
             result = await loop.run_in_executor(None, partial(_provision_sync, organization_id, country))
-        except AppException:
-            await self._mark_failed(organization_id)
+        except AppException as exc:
+            if exc.code != "PROVISIONING_UNCERTAIN":
+                await self._mark_failed(organization_id)
             raise
         except Exception as exc:
-            await self._mark_failed(organization_id)
+            # A network timeout can happen after the provider accepted the order.
+            # Keep the claim so a retry cannot silently purchase another number.
             logger.exception("Telnyx provisioning failed for organization %s", organization_id)
             raise AppException(
                 status_code=503,
