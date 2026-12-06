@@ -584,8 +584,10 @@ def test_the_confirmation_text_uses_the_language_the_caller_spoke(client, mock_d
 
     async def run():
         agent = _receptionist(mock_db, owner_id, socket)
+        await agent.run_tool("set_call_language", json.dumps({"language": "es", "caller_requested": True}))
         booked = await agent.run_tool("book_appointment", json.dumps({"caller_confirmed": True, "date": "2026-08-18", "time": "10:00", "first_name": "Nadia", "language": "es"}))
         assert booked["outcome"] == "booked" and agent.language == "es"
+        await agent.run_tool("set_call_language", json.dumps({"language": "fr", "caller_requested": True}))
         cancelled = await agent.run_tool("cancel_appointment", json.dumps({"caller_confirmed": True, "appointment_id": booked["appointment_id"], "caller_name": "Nadia", "language": "fr"}))
         assert cancelled["outcome"] == "cancelled"
 
