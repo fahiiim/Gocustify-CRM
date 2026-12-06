@@ -154,10 +154,11 @@ class CallMeetingRequestService(SmartFlowBase):
                 )
                 if doc.get("caller_email"):
                     await self._send_confirmation_email(doc)
-                await self._text_customer(user_id, doc, "booked")
+                sms_id = await self._text_customer(user_id, doc, "booked")
                 await self._notify_organization(doc)
                 serialized = _serialize(doc)
                 serialized["booking_outcome"] = "booked"
+                serialized["confirmation_sms_accepted"] = bool(sms_id)
                 return serialized
             except AppException as exc:
                 if exc.code == "CALENDAR_SYNC_REQUIRED":
@@ -528,14 +529,14 @@ class CallMeetingRequestService(SmartFlowBase):
         ) or await self.db.users.find_one({"organization_id": organization_id}, {"_id": 1})
         return str(owner["_id"]) if owner else None
 
-    async def _text_customer(self, user_id: str | None, doc: dict, kind: str) -> None:
+    async def _text_customer(self, user_id: str | None, doc: dict, kind: str) -> str | None:
         """Best-effort SMS from the business's own number, logged in Unified. A failed
         courtesy text never turns a successful booking into an error."""
         from .appointment_notifications import AppointmentNotifier
 
         if not user_id or not doc.get("caller_phone"):
             return
-        await AppointmentNotifier(self.db).notify(
+        return await AppointmentNotifier(self.db).notify(
             user_id,
             kind=kind,
             phone=doc.get("caller_phone"),
