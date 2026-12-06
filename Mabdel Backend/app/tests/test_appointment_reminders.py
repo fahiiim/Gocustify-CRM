@@ -2,12 +2,23 @@ from __future__ import annotations
 
 import asyncio
 from datetime import timedelta
+from unittest.mock import AsyncMock
 
 from bson import ObjectId
+import pytest
 
+from app.core.exceptions import AppException
+from app.services.call_service import CallService
 from app.services.smartflow.appointment_service import AppointmentService
 from app.tests.test_ai_call_settings import _owner_with_org
 from app.utils.helpers import utc_now
+
+
+@pytest.fixture(autouse=True)
+def sms_provider(monkeypatch):
+    provider = AsyncMock(return_value={"id": "mock-reminder-sms"})
+    monkeypatch.setattr(CallService, "send_sms", provider)
+    return provider
 
 
 def _book(mock_db, owner_id, organization_id, *, hours_ahead, phone="+8801711111111", name="Karim", reminder_sent_at=None, buffer_minutes=0):
@@ -27,6 +38,13 @@ def _book(mock_db, owner_id, organization_id, *, hours_ahead, phone="+8801711111
         "timezone": "UTC",
         "reminder_sent_at": reminder_sent_at,
     }
+    asyncio.run(
+        mock_db.organizations.update_one(
+            {"organization_id": organization_id},
+            {"$set": {"telnyx_phone_number": "+12025550111"}},
+            upsert=True,
+        )
+    )
     result = asyncio.run(mock_db.calendar_events.insert_one(document))
     return str(result.inserted_id)
 
@@ -133,3 +151,16 @@ def test_reminders_still_go_out_when_confirmations_are_turned_off(client, mock_d
 
     sent = asyncio.run(AppointmentService(mock_db).send_due_reminders())
     assert sent == 1  # reminders are their own opt-in, independent of the confirmations toggle
+
+
+def test_failed_reminder_is_not_marked_sent_and_can_be_retried(client, mock_db, sms_provider):
+    headers, organization_id = _owner_with_org(client, mock_db, "rem-provider-failure@example.com")
+    client.patch("/api/v1/smartflow/ai-call-settings", headers=headers, json={"appointment_reminders_enabled": True})
+    user = asyncio.run(mock_db.users.find_one({"organization_id": organization_id}))
+    event_id = _book(mock_db, str(user["_id"]), organization_id, hours_ahead=24, buffer_minutes=5)
+    sms_provider.side_effect = AppException(502, "SMS_REJECTED", "Simulated carrier rejection")
+    assert asyncio.run(AppointmentService(mock_db).send_due_reminders()) == 0
+    assert asyncio.run(mock_db.calendar_events.find_one({"_id": ObjectId(event_id)}))["reminder_sent_at"] is None
+    sms_provider.side_effect = None
+    assert asyncio.run(AppointmentService(mock_db).send_due_reminders()) == 1
+    assert sms_provider.await_count == 2
