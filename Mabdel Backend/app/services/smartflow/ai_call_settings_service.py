@@ -119,6 +119,7 @@ class AICallSettingsService(SmartFlowBase):
 
         "language": DEFAULT_LANGUAGE,
         "business_type": None,
+        "website_url": None,
         "custom_instructions": None,
         "greeting_inbound": None,
         "greeting_outbound": None,
