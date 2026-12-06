@@ -7,6 +7,10 @@ export default function LanguageMenuSection({
 }) {
   return (
           <SectionCard icon={Grid3x3} title={t('aiprof_hdr_language_menu')} description={t('aiprof_language_menu_desc')}>
+            <label className="block text-white text-sm font-semibold mb-2" htmlFor="call-default-language">{t('aiprof_default_language')}</label>
+            <select id="call-default-language" value={callSettings?.language || 'en'} onChange={(event) => updateField('language', event.target.value)} className="w-full mb-4 bg-[#131A24] border border-[#243041] rounded-xl text-sm text-white px-3 py-2">
+              {PHONE_LANGUAGE_OPTIONS.map((lang) => <option key={lang.code} value={lang.code}>{lang.name}</option>)}
+            </select>
             <label className="flex items-center gap-2 cursor-pointer mb-3">
               <input
                 type="checkbox"
@@ -54,7 +58,7 @@ export default function LanguageMenuSection({
                     + {t('aiprof_btn_add_option')}
                   </button>
                 ) : null}
-                <p className="text-[#4A5568] text-xs mt-2">{t('aiprof_language_menu_hint')}</p>
+                <p className="text-[#4A5568] text-xs mt-2">{t('aiprof_language_choice_hint')}</p>
               </div>
             ) : null}
           </SectionCard>
