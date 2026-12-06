@@ -16,6 +16,8 @@ TESTS = [
     "test_microsoft_calendar_sync.py", "test_zoom_calendar_sync.py",
     "test_ai_call_reliability.py", "test_ai_call_stream_e2e.py",
     "test_receptionist_workflows.py", "test_location_scheduling.py",
+    "test_client_call_regressions.py", "test_vehicle_inventory_network.py",
+    "test_ai_call_language_menu.py", "test_payment_link.py", "test_appointment_reminders.py",
 ]
 
 
