@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import pytest
 
 from app.services.smartflow.industry_templates import (
     INDUSTRY_TEMPLATES,
     get_industry_preset,
     get_industry_template,
+    normalize_industry_key,
+    is_insurance_eligible_business_type,
 )
 from app.tests.test_realtime_receptionist import FakeOpenAI, _business, _receptionist
 
@@ -117,3 +120,21 @@ def test_get_industry_template_is_case_and_whitespace_sensitive_by_design_and_fa
     # generic fallback rather than a fuzzy guess.
     assert get_industry_template("dental clinic")["supported_intents"] == get_industry_template(None)["supported_intents"]
     assert get_industry_template("Dental Clinic")["supported_intents"] != get_industry_template(None)["supported_intents"]
+
+
+@pytest.mark.parametrize("industry,intent", [("Apartment Complex", "TOUR_REQUEST"), ("Consulting Firm", "PROPOSAL_REQUEST")])
+def test_retained_industries_load_without_sample_business_facts(client, mock_db, monkeypatch, industry, intent):
+    owner_id = _business(client, mock_db, monkeypatch, f"{industry.split()[0].lower()}@example.com", business_type=industry)
+    instructions = asyncio.run(_receptionist(mock_db, owner_id, FakeOpenAI()).build_instructions())
+    assert intent in instructions
+    preset = get_industry_preset(industry)
+    assert preset["staff"] == [] and preset["insurance_plans"] == []
+    assert preset["display_name"] == industry
+
+
+def test_industry_aliases_do_not_turn_removed_auto_repair_or_carpentry_into_a_dealership():
+    assert normalize_industry_key("Carpenter") == "Other"
+    assert normalize_industry_key("Auto Repair Shop") == "Other"
+    assert normalize_industry_key("Car Dealer") == "Car Dealership"
+    assert normalize_industry_key("IT Consulting") == "Consulting Firm"
+    assert not is_insurance_eligible_business_type("Wellness Center")
