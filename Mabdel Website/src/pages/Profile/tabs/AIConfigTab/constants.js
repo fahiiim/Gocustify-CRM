@@ -45,6 +45,8 @@ export const BUSINESS_TYPE_OPTIONS = [
   'Car Dealership',
   'Accounting / Bookkeeping Firm',
   'Veterinary Clinic',
+  'Apartment Complex',
+  'Consulting Firm',
 ];
 
 // Capability choices are enforced by the server on every action.
@@ -62,7 +64,7 @@ export const AI_CAPABILITIES = [
 
 // Mirrors INSURANCE_ELIGIBLE_BUSINESS_TYPES in industry_templates.py - where "do you
 // take my insurance" actually comes up.
-export const INSURANCE_ELIGIBLE_BUSINESS_TYPES = ['Dental Clinic', 'Medical Clinic', 'Chiropractor', 'Wellness Center'];
+export const INSURANCE_ELIGIBLE_BUSINESS_TYPES = ['Dental Clinic', 'Medical Clinic', 'Chiropractor'];
 export const NETWORK_STATUS_OPTIONS = ['in_network', 'out_of_network', 'plan_dependent', 'unknown'];
 
 // Mirrors NotifyRole in app/schemas/smartflow.py.
