@@ -36,6 +36,23 @@ export default function InsuranceSection({ callSettings, updateInsurancePlan, ad
                       className="w-full bg-[#0A1019] border border-[#243246] rounded-lg text-xs text-white px-2.5 py-2 outline-none focus:border-[#9333ea]/50"
                     />
                     <div className="flex items-center gap-3 flex-wrap">
+                      <label className="text-xs text-[#A4B0B7]">
+                        {t('receptionist_insurance_aliases')}
+                        <input value={(plan.aliases || []).join(', ')}
+                          onChange={(event) => updateInsurancePlan(plan.id, 'aliases', event.target.value.split(',').map((alias) => alias.trim()))}
+                          className="block bg-[#0A1019] border border-[#243246] rounded-lg text-white px-2 py-1.5" />
+                      </label>
+                      <label className="text-xs text-[#A4B0B7]">
+                        {t('receptionist_insurance_notes')}
+                        <input maxLength={500} value={plan.notes || ''}
+                          onChange={(event) => updateInsurancePlan(plan.id, 'notes', event.target.value)}
+                          className="block bg-[#0A1019] border border-[#243246] rounded-lg text-white px-2 py-1.5" />
+                      </label>
+                      <label className="text-xs text-[#A4B0B7]">
+                        <input type="checkbox" checked={plan.active !== false}
+                          onChange={(event) => updateInsurancePlan(plan.id, 'active', event.target.checked)} />
+                        {t('receptionist_insurance_active')}
+                      </label>
                       <label className="flex items-center gap-1.5 cursor-pointer">
                         <input
                           type="checkbox"
