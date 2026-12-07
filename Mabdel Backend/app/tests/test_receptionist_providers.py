@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import pytest
 
 from app.tests.test_realtime_receptionist import FakeCallControl, FakeOpenAI, _business, _receptionist
 
@@ -31,6 +32,24 @@ def test_no_providers_configured_adds_nothing_to_the_instructions(client, mock_d
     assert "PROVIDERS" not in instructions
     assert "APPOINTMENT TYPES" not in instructions
     assert "Ask which one the caller wants" not in instructions
+
+
+@pytest.mark.parametrize("permission,visible", [("ai_allowed", True), ("disabled", False), ("human_approval_required", False)])
+def test_service_prices_are_saved_and_only_shared_when_pricing_is_allowed(client, mock_db, monkeypatch, permission, visible):
+    from app.schemas.smartflow.receptionist import AppointmentTypeCreateRequest
+    from app.services.smartflow.provider_service import ProviderService
+
+    owner_id = _business(client, mock_db, monkeypatch, f"service-price-{permission}@example.com", ai_capabilities={"provide_pricing": permission})
+    async def create():
+        service = ProviderService(mock_db)
+        saved = await service.create_appointment_type(owner_id, AppointmentTypeCreateRequest(name="Consultation", duration_minutes=45, price="$75").model_dump())
+        assert saved["price"] == "$75" and saved["duration_minutes"] == 45
+        return saved
+    saved = asyncio.run(create())
+    instructions = asyncio.run(_receptionist(mock_db, owner_id, FakeOpenAI(), FakeCallControl()).build_instructions())
+    assert ("configured price: $75" in instructions) is visible
+    updated = asyncio.run(ProviderService(mock_db).update_appointment_type(owner_id, saved["id"], {"price": None, "active": False}))
+    assert updated["price"] is None and updated["active"] is False
 
 
 def test_the_book_appointment_tool_passes_the_provider_and_type_through(client, mock_db, monkeypatch):
