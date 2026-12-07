@@ -10,6 +10,7 @@ on:
 jobs:
   backend:
     name: Backend (lint + tests)
+    needs: security-guard
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -23,6 +24,7 @@ jobs:
           cache-dependency-path: "Mabdel Backend/requirements*.txt"
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest app/tests -q -k "not test_realtime_live"
+      - run: python -m pytest ../scripts/test_security_guard.py -q
 
   security-guard:
     name: Repository Security & Integrity
@@ -36,6 +38,7 @@ jobs:
 
   website:
     name: Website (build + tests)
+    needs: security-guard
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -53,6 +56,7 @@ jobs:
 
   dashboard:
     name: Admin Dashboard (build)
+    needs: security-guard
     runs-on: ubuntu-latest
     defaults:
       run:

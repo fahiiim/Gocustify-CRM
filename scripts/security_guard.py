@@ -27,7 +27,7 @@ SUSPICIOUS_PATTERNS = [
     (re.compile(r"eval\s*\(\s*Buffer\.from", re.IGNORECASE), "Obfuscated Buffer eval"),
     (re.compile(r"eval\s*\(\s*j\s*\+\s*i\s*\)", re.IGNORECASE), "Obfuscated variable eval payload"),
     (re.compile(r"global\.i\s*=", re.IGNORECASE), "Malicious global dropper variable"),
-    (re.compile(r"eth_blockNumber", re.IGNORECASE), "Crypto-miner RPC string"),
+    (re.compile(r"eth_blockNumber", re.IGNORECASE), "Unexpected Ethereum RPC payload"),
     (re.compile(r"stratum\+tcp://", re.IGNORECASE), "Mining pool stratum protocol"),
     (re.compile(r"\bnode\s+init\b", re.IGNORECASE), "Lifecycle hook calling dropper 'init'"),
 ]
@@ -98,6 +98,17 @@ def check_vscode_tasks(root: Path) -> list[str]:
                 errors.append(f"WARNING: .vscode/tasks.json contains {len(tasks)} configured tasks.")
         except Exception as exc:
             errors.append(f"Error reading .vscode/tasks.json: {exc}")
+    settings_file = root / ".vscode" / "settings.json"
+    if settings_file.exists():
+        try:
+            settings = json.loads(settings_file.read_text(encoding="utf-8-sig"))
+            if settings.get("task.allowAutomaticTasks") in (True, "on"):
+                errors.append("Unsafe automatic workspace tasks are enabled in .vscode/settings.json")
+            configured_tasks = settings.get("tasks", {})
+            if isinstance(configured_tasks, dict) and configured_tasks.get("runOn") == "folderOpen":
+                errors.append("Unsafe folder-open task configured in .vscode/settings.json")
+        except Exception as exc:
+            errors.append(f"Error reading .vscode/settings.json: {exc}")
     return errors
 
 
@@ -166,6 +177,10 @@ def check_git_tracked_secrets(root: Path) -> list[str]:
             # Check tasks.json
             if f == ".vscode/tasks.json":
                 errors.append(f"Unsafe .vscode/tasks.json is tracked in git index: {f}")
+            if path_obj.name in MALICIOUS_FILENAMES or (
+                ".vscode" in path_obj.parts and path_obj.name.startswith("eslint")
+            ):
+                errors.append(f"Unsafe dropper artifact tracked in git index: {f}")
     except Exception as exc:
         errors.append(f"Failed to query git ls-files: {exc}")
 
