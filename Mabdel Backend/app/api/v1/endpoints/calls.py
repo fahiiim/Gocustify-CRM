@@ -50,8 +50,15 @@ async def _prewarm_ai_session(
     is_outbound: bool,
 ) -> None:
     """Starts connecting RealtimeReceptionist (or prewarming classic TTS) while Telnyx brings up the media stream."""
+    if call_id in active_sessions:
+        return
     user_id = call_log.get("user_id") or "guest"
-    if await choose_voice_engine(service.db, user_id) == "realtime":
+    engine = await choose_voice_engine(service.db, user_id)
+    # Engine selection awaits the database. The stream can attach in that window;
+    # never replace the agent whose reader and audio callback are already live.
+    if call_id in active_sessions:
+        return
+    if engine == "realtime":
         agent = RealtimeReceptionist(call_id, ai_service, service, call_log=call_log, call_control=call_service)
         agent.user_id = user_id
         agent.is_outbound = is_outbound
@@ -177,7 +184,7 @@ def get_voice_service(db: AsyncIOMotorDatabase = Depends(get_mongo_database)) ->
     return TelnyxWebVoiceService(db)
 
 
-@router.post("/calls/{call_sid}/action")
+@router.post("/calls/{call_sid:path}/action")
 async def call_action(
     call_sid: str,
     request: CallActionRequest,
@@ -192,6 +199,16 @@ async def call_action(
     """
     user_id = str(current_user["_id"])
     user = current_user
+
+    # A calls:manage permission applies to this organization, not to any carrier
+    # call ID supplied by the caller. Browser ring legs belong to their inbound log.
+    logged_call_id = pending_browser_rings.get(call_sid) or call_sid
+    call_log = await service.db.call_logs.find_one({"twilio_call_sid": logged_call_id})
+    if not call_log:
+        raise AppException(404, "CALL_NOT_FOUND", "The call was not found.")
+    team_ids = {str(value) for value in await service._resolve_team_user_ids(user_id)}
+    if str(call_log.get("user_id")) not in team_ids:
+        raise AppException(403, "FORBIDDEN_CALL_ACCESS", "Not authorized to control this call.")
 
     # If request specifies a user_id, ensure caller has access (same user or same organization)
     if request.user_id and request.user_id != user_id:
@@ -520,10 +537,10 @@ async def _handle_browser_ring_answered(ring_leg_id: str, service: SmartFlowServ
 
 
 async def _handle_browser_ring_hangup(ring_leg_id: str, payload, service: SmartFlowService) -> None:
-    """The browser ring leg ended before anyone answered it. Two genuinely different
+    """The browser ring leg ended before anyone answered it. Two different
     cases, both arriving as call.hangup on the ring leg:
-    - hangup_cause "timeout" — Telnyx's own timeout_secs on the dial fired because
-      nobody answered in time. Falls back to AI, same as always.
+    - "timeout" or "no_answer" - nobody answered in time. Telnyx uses no_answer
+      when retry_on_timeout is false. Both fall back to AI.
     - anything else (e.g. "call_rejected") — the team member explicitly declined via
       the Reject button. That must NOT hand the caller to AI (confirmed with the
       user: reject means neither the human nor the AI picks up) — hang up the
@@ -535,7 +552,7 @@ async def _handle_browser_ring_hangup(ring_leg_id: str, payload, service: SmartF
     if not inbound_call_id:
         return
     hangup_cause = (getattr(payload, "hangup_cause", None) or "").strip().lower()
-    if hangup_cause == "timeout":
+    if hangup_cause in {"timeout", "no_answer"}:
         logger.info("Call %s: browser ring timed out, falling back to AI.", inbound_call_id)
         await _answer_with_ai_permission(inbound_call_id, service)
     else:
@@ -645,6 +662,12 @@ async def _handle_call_status(service: SmartFlowService, call_id: str, event_typ
             pass
         try:
             import inspect
+            try:
+                await _prewarm_ai_session(call_id, call, service, is_outbound=True)
+            except Exception:
+                # Preparing a greeting is an optimization. The media connection
+                # must still start if preparation fails; its handler can initialize.
+                logger.warning("Call %s: outbound AI prewarm failed", call_id, exc_info=True)
             sig = inspect.signature(call_service.start_streaming)
             kwargs = {"websocket_url": call_service.build_media_stream_url(call_id)}
             if "record_calls" in sig.parameters:
@@ -655,11 +678,6 @@ async def _handle_call_status(service: SmartFlowService, call_id: str, event_typ
                     {"_id": call["_id"]},
                     {"$set": {"ai_stream_started": True, "updated_at": utc_now()}},
                 )
-                # Telnyx needs a second or two to bring the stream up. Build the agent
-                # and render its greeting audio now, in that window, so the callee
-                # hears the first word as soon as the stream is live instead of waiting
-                # out a TTS round trip on top of it. call_stream picks this agent up.
-                await _prewarm_ai_session(call_id, call, service, is_outbound=True)
         except Exception as exc:
             logger.error("Failed to start outbound streaming for call %s: %s", call_id, exc)
 
@@ -876,7 +894,7 @@ async def _post_lead_call_summary(db, call_id: str, user_id: str, summary: dict)
         logger.warning("Call %s: could not attach the call summary to the lead", call_id, exc_info=True)
 
 
-@router.get("/calls/{call_sid}/transcript")
+@router.get("/calls/{call_sid:path}/transcript")
 async def get_live_call_transcript(
     call_sid: str,
     current_user: dict = Depends(get_current_user),
@@ -895,7 +913,7 @@ async def get_live_call_transcript(
         )
 
     log_user_id = str(call_log.get("user_id") or "")
-    if log_user_id != user_id and log_user_id != "guest":
+    if log_user_id != user_id:
         team_user_ids = []
         if current_user.get("organization_id"):
             team_user_ids = await resolve_organization_user_ids(service.db, current_user["organization_id"])
@@ -971,7 +989,9 @@ async def _run_realtime_stream(websocket: WebSocket, call_id: str, receptionist:
             pass
 
 
-@router.websocket("/calls/stream/{call_id}", name="call_stream")
+# Call Control IDs can contain slashes. ASGI decodes %2F before matching routes,
+# so the ordinary string converter rejects otherwise valid carrier stream URLs.
+@router.websocket("/calls/stream/{call_id:path}", name="call_stream")
 async def call_stream(websocket: WebSocket, call_id: str) -> None:
     """
     Receive live audio chunks, send AI audio reply.
@@ -1005,6 +1025,7 @@ async def call_stream(websocket: WebSocket, call_id: str) -> None:
             receptionist.user_id = user_id_val
             receptionist.is_outbound = is_outbound_call(call_log)
             receptionist.caller_phone = other_party_number(call_log)
+            active_sessions[call_id] = receptionist
         receptionist.call_log = call_log
         if await receptionist.connect():
             from app.services.smartflow.ivr_engine import ivr_engine
