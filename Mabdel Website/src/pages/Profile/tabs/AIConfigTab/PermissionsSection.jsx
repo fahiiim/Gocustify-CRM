@@ -18,18 +18,13 @@ export default function PermissionsSection({ callSettings, updateCapability, t }
                 return (
                   <div key={capability.key} className="flex items-center justify-between gap-3 rounded-xl border border-[#243041] bg-[#131A24] px-4 py-3">
                     <span className="text-white text-sm font-semibold">{capability.label || t(capability.labelKey)}</span>
-                    <select
+                    <input
+                      type="checkbox"
                       aria-label={capability.label || t(capability.labelKey)}
-                      value={value}
-                      onChange={(event) => updateCapability(capability.key, event.target.value)}
+                      checked={value !== 'disabled'}
+                      onChange={(event) => updateCapability(capability.key, event.target.checked ? 'ai_allowed' : 'disabled')}
                       className="bg-[#0A1019] border border-[#243246] rounded-lg text-xs text-white px-2.5 py-2 outline-none focus:border-[#9333ea]/50"
-                    >
-                      <option value="disabled">{t('aiprof_perm_disabled')}</option>
-                      <option value="ai_allowed">{t('aiprof_perm_ai_allowed')}</option>
-                      {capability.supportsApproval ? (
-                        <option value="human_approval_required">{t('aiprof_perm_human_approval_required')}</option>
-                      ) : null}
-                    </select>
+                    />
                   </div>
                 );
               })}
