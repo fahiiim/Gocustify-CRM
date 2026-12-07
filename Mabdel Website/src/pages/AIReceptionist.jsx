@@ -58,6 +58,8 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { smartflowApi } from '../api/services';
 import { useLanguage } from '../context/LanguageContext';
 import { useAuthStore } from '../store/useAuthStore';
+import PermissionsSection from './Profile/tabs/AIConfigTab/PermissionsSection';
+import InsuranceSection from './Profile/tabs/AIConfigTab/InsuranceSection';
 
 // Standard Voices with preview samples
 const VOICE_OPTIONS = [
@@ -76,6 +78,8 @@ const LANGUAGE_OPTIONS = [
   { code: 'ar', name: 'العربية' },
 ];
 
+const formatHour = (hour) => `${hour % 12 || 12}:00 ${hour % 24 >= 12 ? 'PM' : 'AM'}`;
+
 export default function AIReceptionist() {
   const { t } = useLanguage();
   const { user } = useAuthStore();
@@ -85,12 +89,13 @@ export default function AIReceptionist() {
   const [businessProfile, setBusinessProfile] = useState(null);
   const [businessHours, setBusinessHours] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [saving, setSaving] = useState(false);
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
 
   // Industry Template State
-  const [selectedIndustry, setSelectedIndustry] = useState('Dentist (Dental Clinic)');
+  const [selectedIndustry, setSelectedIndustry] = useState('Other');
   const [templateAppliedBadge, setTemplateAppliedBadge] = useState('Template Applied');
   const [templateSummary, setTemplateSummary] = useState('Preloaded: dental intents, services, insurance, and phrasing.');
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
@@ -114,8 +119,6 @@ export default function AIReceptionist() {
   const [editingService, setEditingService] = useState(null);
   const [staffModalOpen, setStaffModalOpen] = useState(false);
   const [editingStaff, setEditingStaff] = useState(null);
-  const [insuranceModalOpen, setInsuranceModalOpen] = useState(false);
-  const [editingPlan, setEditingPlan] = useState(null);
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
 
   // ── Form States for Modals ──
@@ -186,50 +189,11 @@ export default function AIReceptionist() {
     return `${dayStr} • ${hourStr}`;
   };
 
-  const [insuranceForm, setInsuranceForm] = useState({
-    payer: '',
-    plan_name: 'PPO',
-    network_status: 'in_network',
-    verification_required: true,
-    active: true,
-  });
-
-  // Permissions Toggles
-  const [permissions, setPermissions] = useState({
-    schedule: true,
-    reschedule: true,
-    cancel: true,
-    check_availability: true,
-    send_sms: true,
-    send_email: true,
-    create_update_contacts: true,
-    create_lead_new_only: true,
-    add_tasks_reminders: true,
-    create_service_tickets: true,
-    send_payment_link: true,
-    transfer_calls_staff: true,
-  });
-
   // Other Configs
   const [paymentsConfig, setPaymentsConfig] = useState({
     accept_by_phone: true,
     send_payment_link: true,
     confirm_payment_received: true,
-  });
-
-  const [recordingConfig, setRecordingConfig] = useState({
-    record_calls: true,
-    generate_transcripts: true,
-    retention_days: 365,
-    redact_sensitive_data: true,
-  });
-
-  const [consentConfig, setConsentConfig] = useState({
-    outbound_calls_enabled: true,
-    call_types: 'Transactional, Follow-up, Reminder',
-    require_consent: true,
-    use_consent_script: true,
-    honor_dnc: true,
   });
 
   const [crmLeadConfig, setCrmLeadConfig] = useState({
@@ -280,20 +244,19 @@ export default function AIReceptionist() {
     user?.business_name ||
     user?.organization_name ||
     user?.company_name ||
-    (user?.full_name ? `${user.full_name}'s Office` : 'My Business');
+    t('receptionist_business_name_missing');
 
   const activeBusinessPhone =
     businessProfile?.phone_number ||
     businessProfile?.phone ||
-    user?.phone_number ||
-    '(555) 123-4567';
+    user?.phone_number || '';
 
   const formatHours = (hoursData) => {
     if (!hoursData) return 'Mon - Fri: 8:00 AM - 5:00 PM';
     const sH = hoursData.start_hour !== undefined ? hoursData.start_hour : 8;
     const eH = hoursData.end_hour !== undefined ? hoursData.end_hour : 17;
-    const sLabel = `${sH > 12 ? sH - 12 : sH || 12}:00 ${sH >= 12 ? 'PM' : 'AM'}`;
-    const eLabel = `${eH > 12 ? eH - 12 : eH || 12}:00 ${eH >= 12 ? 'PM' : 'AM'}`;
+    const sLabel = formatHour(sH);
+    const eLabel = formatHour(eH);
     const days = hoursData.days || [0, 1, 2, 3, 4];
     const daysStr = days.length === 7 ? 'Every day'
       : days.length === 6 ? 'Mon - Sat'
@@ -309,10 +272,11 @@ export default function AIReceptionist() {
   const loadData = useCallback(async () => {
     try {
       setLoading(true);
+      setLoadFailed(false);
       const [settingsRes, profileRes, hoursRes] = await Promise.all([
-        smartflowApi.getAICallSettings().catch(() => null),
-        smartflowApi.getBusinessProfile?.().catch(() => null),
-        smartflowApi.getBusinessHours?.().catch(() => null),
+        smartflowApi.getAICallSettings(),
+        smartflowApi.getBusinessProfile(),
+        smartflowApi.getBusinessHours(),
       ]);
 
       const data = settingsRes?.data?.data || {};
@@ -320,6 +284,8 @@ export default function AIReceptionist() {
       const hours = hoursRes?.data?.data || null;
 
       setCallSettings(data);
+      setPaymentsConfig((prev) => ({ ...prev, ...data.payments_config }));
+      setCrmLeadConfig((prev) => ({ ...prev, ...data.crm_lead_config }));
       if (profileRes?.data?.data) {
         setBusinessProfile(profile);
       }
@@ -327,15 +293,15 @@ export default function AIReceptionist() {
         setBusinessHours(hours);
       }
 
-      const bName = profile.business_name || user?.business_name || user?.company_name || 'My Business';
-      const bType = data?.business_type || 'Dental Clinic';
+      const bName = profile.business_name || user?.business_name || user?.company_name || '{business}';
+      const bType = data?.business_type || 'Other';
 
       // Load saved services & staff if available
-      let loadedStaff = null;
+      let loadedStaff = [];
       try {
         const provRes = await smartflowApi.getProviders();
         const provs = provRes?.data?.data || provRes?.data || [];
-        if (Array.isArray(provs) && provs.length > 0) {
+        if (Array.isArray(provs)) {
           loadedStaff = provs.map((p) => ({
             id: p.id,
             name: p.name,
@@ -347,22 +313,17 @@ export default function AIReceptionist() {
           }));
         }
       } catch (err) {
-        console.warn('Could not load providers from /smartflow/providers:', err);
-      }
-
-      if (data?.industry_conditional_data?.services?.length) {
-        setServicesList(data.industry_conditional_data.services);
-      }
-      if (loadedStaff && loadedStaff.length > 0) {
-        setStaffList(loadedStaff);
-      } else if (data?.industry_conditional_data?.staff?.length) {
-        setStaffList(data.industry_conditional_data.staff);
+        throw err;
       }
 
       await applyIndustryTemplate(bType, data, false, bName);
+      setStaffList(loadedStaff);
+      const typesResponse = await smartflowApi.getAppointmentTypes();
+      setServicesList(typesResponse?.data?.data || []);
     } catch (err) {
       console.error('Failed to load receptionist settings:', err);
-      setErrorMessage('Could not load current settings. Running with defaults.');
+      setLoadFailed(true);
+      setErrorMessage(t('receptionist_load_failed'));
     } finally {
       setLoading(false);
     }
@@ -398,41 +359,14 @@ export default function AIReceptionist() {
         setTemplateSummary(preset.summary || `Preloaded defaults for ${normKey}`);
         setTemplateAppliedBadge('Template Applied');
 
-        // Set Services (preserve user saved services on load)
-        if (!showConfirm && existingData?.industry_conditional_data?.services?.length) {
-          setServicesList(existingData.industry_conditional_data.services);
-        } else if (!servicesList.length || showConfirm) {
-          setServicesList(preset.services || [
-            { id: '1', name: 'General Consultation', duration_minutes: 30, provider_role: 'Specialist', active: true },
-          ]);
-        }
-
-        // Set Staff (preserve user saved staff on load)
-        if (!showConfirm && existingData?.industry_conditional_data?.staff?.length) {
-          setStaffList(existingData.industry_conditional_data.staff);
-        } else if (!staffList.length || showConfirm) {
-          setStaffList(preset.staff || [
-            { id: '1', name: 'Front Desk', role: 'Intake & Scheduling', active: true },
-          ]);
-        }
-
-        // Set Insurance (preserve user saved insurance plans on load)
-        if (!showConfirm && existingData?.insurance_plans?.length) {
-          setInsurancePlans(existingData.insurance_plans);
-        } else if (preset.insurance_plans) {
-          setInsurancePlans(preset.insurance_plans);
-        } else {
-          setInsurancePlans([]);
-        }
-
-        if (preset.conditional_data) {
-          setConditionalData(preset.conditional_data);
-        }
-
-        // Set Custom Phrases (preserve user saved custom phrases on load)
-        if (!showConfirm && existingData?.custom_phrases?.length) {
-          setCustomPhrases(existingData.custom_phrases);
-        } else {
+        // Industry examples are vocabulary, never verified business facts. Loading
+        // or changing a template must not create fictional staff or accepted plans.
+        if (existingData) {
+          setServicesList(existingData.industry_conditional_data?.services || []);
+          setInsurancePlans(existingData.insurance_plans || []);
+          setConditionalData(existingData.industry_conditional_data || {});
+          setCustomPhrases(existingData.custom_phrases || []);
+        } else if (showConfirm) {
           setCustomPhrases(preset.custom_phrases || ['Our office', 'Our team', 'Your appointment']);
         }
 
@@ -447,7 +381,7 @@ export default function AIReceptionist() {
           setEmergencyMode(existingData.emergency_response_mode === 'direct_to_911' ? 'direct_to_911' : 'take_message');
         }
 
-        // Set Sample Test Queries with dynamic business name
+        // Examples can be submitted to the real simulator; they are not results.
         if (preset.sample_test_queries && preset.sample_test_queries.length > 0) {
           const dynamicQueries = preset.sample_test_queries.map((q) => ({
             ...q,
@@ -455,27 +389,8 @@ export default function AIReceptionist() {
           }));
           setSampleQueries(dynamicQueries);
 
-          const first = dynamicQueries[0];
-          setLatestResult({
-            detected_intent: first.intent,
-            recognized_entity: first.entity,
-            backend_lookup: first.lookup,
-            action_taken: first.action,
-            reply: first.reply,
-            success: true,
-          });
-
-          setConversationHistory([
-            { sender: 'user', text: first.query, time: '10:00 AM' },
-            {
-              sender: 'bot',
-              intent: first.intent,
-              entity: first.entity,
-              statusBadge: 'Verified',
-              reply: first.reply,
-              time: '10:00 AM',
-            },
-          ]);
+          setLatestResult(null);
+          setConversationHistory([]);
         }
 
         // Formulate personalized greeting templates substituting dynamic business name
@@ -489,7 +404,7 @@ export default function AIReceptionist() {
         setCallSettings((prev) => ({
           ...(prev || existingData || {}),
           business_type: normKey,
-          assistant_name: prev?.assistant_name || existingData?.assistant_name || 'Sarah',
+          assistant_name: prev?.assistant_name || existingData?.assistant_name || null,
           voice_id: prev?.voice_id || existingData?.voice_id || 'female_warm',
           greeting_inbound: showConfirm
             ? customizedInbound
@@ -505,6 +420,59 @@ export default function AIReceptionist() {
   };
 
   // ── Save Master Settings to Backend ──
+  const handleSaveService = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    setErrorMessage('');
+    const payload = {
+      name: serviceForm.name.trim(), duration_minutes: Number(serviceForm.duration_minutes),
+      price: serviceForm.price?.trim() || null, active: serviceForm.active,
+      eligible_provider_ids: serviceForm.eligible_provider_ids || [],
+    };
+    try {
+      const response = editingService
+        ? await smartflowApi.updateAppointmentType(editingService.id, payload)
+        : await smartflowApi.createAppointmentType(payload);
+      const saved = response?.data?.data;
+      if (!saved?.id) throw new Error('Missing saved service');
+      setServicesList((current) => editingService
+        ? current.map((service) => service.id === editingService.id ? saved : service)
+        : [...current, saved]);
+      setServiceModalOpen(false);
+    } catch (err) {
+      setErrorMessage(err?.response?.data?.message || t('receptionist_service_save_failed'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleSaveStaff = async (e) => {
+    e.preventDefault();
+    setSaving(true);
+    setErrorMessage('');
+    const payload = {
+      name: staffForm.name.trim(), role_title: staffForm.role?.trim() || null,
+      working_days: staffForm.working_days,
+      working_hours: { start_hour: Number(staffForm.start_hour), end_hour: Number(staffForm.end_hour) },
+    };
+    try {
+      const response = editingStaff
+        ? await smartflowApi.updateProvider(editingStaff.id, { ...payload, active: staffForm.active })
+        : await smartflowApi.createProvider(payload);
+      const saved = response?.data?.data;
+      if (!saved?.id) throw new Error('Missing saved provider');
+      const item = { ...saved, role: saved.role_title || '', ...saved.working_hours };
+      setStaffList((current) => editingStaff
+        ? current.map((staff) => staff.id === editingStaff.id ? item : staff)
+        : [...current, item]);
+      setStaffModalOpen(false);
+    } catch (err) {
+      setErrorMessage(err?.response?.data?.message || t('receptionist_staff_save_failed'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSave = async () => {
     setSaving(true);
     setErrorMessage('');
@@ -513,6 +481,7 @@ export default function AIReceptionist() {
         assistant_name: callSettings?.assistant_name?.trim() || null,
         voice_id: callSettings?.voice_id || 'female_warm',
         business_type: selectedIndustry,
+        ai_capabilities: callSettings?.ai_capabilities || {},
         website_url: callSettings?.website_url || activeBusinessWebsite || null,
         language: callSettings?.language || 'en',
         language_menu_enabled: Boolean(callSettings?.language_menu_enabled),
@@ -526,8 +495,6 @@ export default function AIReceptionist() {
         emergency_keywords: emergencyKeywords,
         emergency_response_mode: emergencyMode.includes('911') ? 'direct_to_911' : 'take_message',
         payments_config: paymentsConfig,
-        recording_config: recordingConfig,
-        outbound_consent_config: consentConfig,
         crm_lead_config: crmLeadConfig,
         industry_conditional_data: {
           ...conditionalData,
@@ -569,10 +536,19 @@ export default function AIReceptionist() {
         days,
       };
 
-      await Promise.all([
-        smartflowApi.updateBusinessProfile(profilePayload),
-        smartflowApi.updateAICallSettings({ website_url: profilePayload.website }),
-        smartflowApi.updateBusinessHours(hoursPayload).catch(() => null),
+      const previousProfile = {
+        business_name: businessProfile?.business_name || '',
+        phone_number: businessProfile?.phone_number || businessProfile?.phone || '',
+        website: businessProfile?.website || '',
+        office_address_text: businessProfile?.office_address_text || '',
+      };
+      const changedProfile = Object.fromEntries(Object.entries(profilePayload)
+        .filter(([key, value]) => (value || '') !== previousProfile[key]));
+
+      const [, , hoursResponse] = await Promise.all([
+        Object.keys(changedProfile).length ? smartflowApi.updateBusinessProfile(changedProfile) : Promise.resolve(),
+        'website' in changedProfile ? smartflowApi.updateAICallSettings({ website_url: profilePayload.website }) : Promise.resolve(),
+        smartflowApi.updateBusinessHours(hoursPayload),
       ]);
 
       setBusinessProfile((prev) => ({
@@ -582,7 +558,7 @@ export default function AIReceptionist() {
 
       setBusinessHours((prev) => ({
         ...(prev || {}),
-        ...hoursPayload,
+        ...(hoursResponse?.data?.data || hoursPayload),
       }));
 
       // Update scripts to replace previous business name if requested
@@ -625,19 +601,21 @@ export default function AIReceptionist() {
     try {
       let sId = testSessionId;
       if (!sId) {
-        const startRes = await smartflowApi.startAICallTest().catch(() => null);
-        sId = startRes?.data?.data?.session_id || 'local_session';
+        const startRes = await smartflowApi.startAICallTest();
+        sId = startRes?.data?.data?.session_id;
+        if (!sId) throw new Error(t('receptionist_test_failed'));
         setTestSessionId(sId);
       }
 
-      const res = await smartflowApi.sendAICallTestMessage(sId, text).catch(() => null);
+      const res = await smartflowApi.sendAICallTestMessage(sId, text);
       const data = res?.data?.data;
+      if (!data?.reply) throw new Error(t('receptionist_test_failed'));
 
       const intent = data?.detected_intent || 'General Inquiry';
       const entity = data?.recognized_entity || 'Service Inquiry';
-      const lookup = data?.backend_lookup || 'Found active records';
-      const action = data?.action_taken || 'AI handles directly';
-      const reply = data?.reply || `Thank you for contacting ${activeBusinessName}! I would be glad to help you with that.`;
+      const lookup = data?.backend_lookup || '';
+      const action = data?.action_taken || '';
+      const reply = data.reply;
 
       const resultObj = {
         detected_intent: intent,
@@ -645,7 +623,7 @@ export default function AIReceptionist() {
         backend_lookup: lookup,
         action_taken: action,
         reply: reply,
-        success: true,
+        success: data.success === true,
       };
 
       setLatestResult(resultObj);
@@ -654,14 +632,15 @@ export default function AIReceptionist() {
         sender: 'bot',
         intent: intent,
         entity: entity,
-        statusBadge: intent === 'Insurance Question' ? 'In Network' : 'Matched',
+        statusBadge: data.success === true ? 'Matched' : '',
         reply: reply,
         time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
       };
 
       setConversationHistory((prev) => [...prev, botMsg]);
     } catch (err) {
-      console.warn('Simulation fallback active:', err);
+      setLatestResult(null);
+      setErrorMessage(err?.response?.data?.message || t('receptionist_test_failed'));
     } finally {
       setTestSending(false);
     }
@@ -701,13 +680,18 @@ export default function AIReceptionist() {
   };
 
   // Conditional Card checks
-  const isHealthcare = selectedIndustry.includes('Dentist') || selectedIndustry.includes('Medical') || selectedIndustry.includes('Chiro') || selectedIndustry.includes('Wellness');
+  const isHealthcare = selectedIndustry.includes('Dentist') || selectedIndustry.includes('Dental') || selectedIndustry.includes('Medical') || selectedIndustry.includes('Chiro');
   const isLawFirm = selectedIndustry.includes('Law');
   const isHomeServices = selectedIndustry.includes('Home');
   const isDealership = selectedIndustry.includes('Dealer') || selectedIndustry.includes('Car');
   const isAccounting = selectedIndustry.includes('Accounting') || selectedIndustry.includes('Bookkeeping');
   const isRealEstate = selectedIndustry.includes('Real Estate');
   const isVeterinary = selectedIndustry.includes('Veterinary');
+
+  if (loading) return <div role="status" className="p-6 text-slate-300">{t('bh_loading')}</div>;
+  if (loadFailed) return <div role="alert" className="p-6 text-rose-300">
+    <p>{errorMessage}</p><button type="button" onClick={loadData}>{t('receptionist_retry')}</button>
+  </div>;
 
   return (
     <div className="min-h-screen bg-[#0e0e14] text-slate-100 pb-20 selection:bg-purple-600 selection:text-white">
@@ -803,6 +787,8 @@ export default function AIReceptionist() {
                   <option value="Accounting / Bookkeeping Firm">Accounting & Tax Firm</option>
                   <option value="Real Estate Agency">Real Estate Agency</option>
                   <option value="Veterinary Clinic">Veterinary Clinic</option>
+                  <option value="Apartment Complex">{t('industry_apartment_complex')}</option>
+                  <option value="Consulting Firm">{t('industry_consulting_firm')}</option>
                   <option value="Other">Other / General Business</option>
                 </select>
                 <ChevronDown className="h-3.5 w-3.5 text-slate-400 absolute right-2.5 top-2.5 pointer-events-none" />
@@ -856,7 +842,6 @@ export default function AIReceptionist() {
             { id: 'after-hours', label: 'After-Hours' },
             { id: 'payments', label: 'Payments' },
             { id: 'recording', label: 'Recording' },
-            { id: 'consent', label: 'Consent & Outbound' },
             { id: 'crm', label: 'CRM & Leads' },
           ].map((tab) => (
             <button
@@ -923,7 +908,7 @@ export default function AIReceptionist() {
                     </div>
                     <div className="flex justify-between py-1.5">
                       <span className="text-slate-400">AI Name:</span>
-                      <span className="font-medium text-slate-200">{callSettings?.assistant_name || 'Sarah'}</span>
+                      <span className="font-medium text-slate-200">{callSettings?.assistant_name || t('receptionist_virtual_assistant')}</span>
                     </div>
                   </div>
                 </div>
@@ -932,8 +917,8 @@ export default function AIReceptionist() {
                   <button
                     onClick={() => {
                       setBusinessForm({
-                        business_name: activeBusinessName,
-                        phone_number: activeBusinessPhone,
+                        business_name: businessProfile?.business_name || '',
+                        phone_number: businessProfile?.phone_number || businessProfile?.phone || '',
                         website: activeBusinessWebsite,
                         office_address_text: activeBusinessAddress,
                         start_hour: businessHours?.start_hour ?? 8,
@@ -1104,7 +1089,7 @@ export default function AIReceptionist() {
                         <tr key={serv.id} className="text-slate-200">
                           <td className="py-2 font-medium">{serv.name}</td>
                           <td className="py-2 text-slate-400">{serv.duration_minutes} min</td>
-                          <td className="py-2 text-slate-400">{serv.provider_role}</td>
+                          <td className="py-2 text-slate-400">{(serv.eligible_provider_ids || []).map((id) => staffList.find((staff) => staff.id === id)?.name).filter(Boolean).join(', ') || t('receptionist_any_provider')}</td>
                           <td className="py-2 text-right">
                             <div className="flex items-center justify-end gap-1">
                               <button
@@ -1114,6 +1099,7 @@ export default function AIReceptionist() {
                                     name: serv.name,
                                     duration_minutes: serv.duration_minutes,
                                     provider_role: serv.provider_role,
+                                    eligible_provider_ids: serv.eligible_provider_ids || [],
                                     price: serv.price || '',
                                     active: serv.active ?? true,
                                   });
@@ -1126,7 +1112,9 @@ export default function AIReceptionist() {
                               </button>
                               <button
                                 onClick={() => {
-                                  setServicesList(servicesList.filter((s) => s.id !== serv.id));
+                                  smartflowApi.deleteAppointmentType(serv.id)
+                                    .then(() => setServicesList((current) => current.filter((s) => s.id !== serv.id)))
+                                    .catch((err) => setErrorMessage(err?.response?.data?.message || t('receptionist_service_save_failed')));
                                 }}
                                 className="p-1 hover:text-rose-400 text-slate-400 transition cursor-pointer"
                                 title="Delete Service"
@@ -1211,10 +1199,9 @@ export default function AIReceptionist() {
                         </button>
                         <button
                           onClick={() => {
-                            if (staff.id && !staff.id.toString().startsWith('staff_')) {
-                              smartflowApi.deleteProvider(staff.id).catch(() => {});
-                            }
-                            setStaffList(staffList.filter((s) => s.id !== staff.id));
+                            smartflowApi.deleteProvider(staff.id)
+                              .then(() => setStaffList((current) => current.filter((s) => s.id !== staff.id)))
+                              .catch((err) => setErrorMessage(err?.response?.data?.message || t('receptionist_staff_save_failed')));
                           }}
                           className="p-1.5 hover:text-rose-400 text-slate-400 transition cursor-pointer"
                           title="Delete Member"
@@ -1248,114 +1235,16 @@ export default function AIReceptionist() {
             </div>
 
             {/* Row 4: CONDITIONAL SECTION (Adapts by Business Type) */}
-            {isHealthcare && (
-              <div id="insurance" className="bg-[#14141f] border border-[#2e2640] rounded-none p-5 shadow-lg">
-                <div className="flex items-center justify-between mb-2">
-                  <div className="flex items-center gap-2">
-                    <Shield className="h-4 w-4 text-purple-400" />
-                    <h3 className="font-semibold text-sm text-white">Insurance (Healthcare Only)</h3>
-                  </div>
-                  <span className="text-[10px] px-2 py-0.5 rounded-none bg-purple-950 text-purple-300 border border-purple-800 font-medium">
-                    Dentist / Medical / Chiropractor Only
-                  </span>
-                </div>
-                <p className="text-xs text-slate-400 mb-3">Accepted insurance plans, network status, and verification rules.</p>
-
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-xs">
-                    <thead>
-                      <tr className="text-slate-400 border-b border-[#232334] pb-1">
-                        <th className="pb-1 font-medium">Insurance / Payer</th>
-                        <th className="pb-1 font-medium">Plan / Type</th>
-                        <th className="pb-1 font-medium">Network Status</th>
-                        <th className="pb-1 font-medium">Verification</th>
-                        <th className="pb-1 font-medium text-right">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#1e1e2c]">
-                      {insurancePlans.map((plan) => (
-                        <tr key={plan.id} className="text-slate-200">
-                          <td className="py-2.5 font-medium flex items-center gap-2">
-                            <ShieldCheck className="h-3.5 w-3.5 text-purple-400" />
-                            {plan.payer}
-                          </td>
-                          <td className="py-2.5 text-slate-400">{plan.plan_name || 'PPO'}</td>
-                          <td className="py-2.5">
-                            <span className={`px-2 py-0.5 rounded-none text-[10px] font-medium ${
-                              plan.network_status === 'in_network'
-                                ? 'bg-emerald-950 text-emerald-300 border border-emerald-800'
-                                : 'bg-amber-950 text-amber-300 border border-amber-800'
-                            }`}>
-                              {plan.network_status === 'in_network' ? 'In-Network' : 'Plan Dependent'}
-                            </span>
-                          </td>
-                          <td className="py-2.5 text-slate-400">
-                            {plan.verification_required ? 'Required' : 'Optional'}
-                          </td>
-                          <td className="py-2.5 text-right">
-                            <div className="flex items-center justify-end gap-1.5">
-                              <button
-                                onClick={() => {
-                                  setInsurancePlans(insurancePlans.map((p) => p.id === plan.id ? { ...p, active: !p.active } : p));
-                                }}
-                                className={`px-2 py-0.5 text-[10px] rounded-none font-medium cursor-pointer ${
-                                  plan.active ? 'bg-emerald-950 text-emerald-300 border border-emerald-800' : 'bg-slate-800 text-slate-400'
-                                }`}
-                              >
-                                {plan.active ? 'Active' : 'Disabled'}
-                              </button>
-                              <button
-                                onClick={() => {
-                                  setEditingPlan(plan);
-                                  setInsuranceForm({
-                                    payer: plan.payer,
-                                    plan_name: plan.plan_name || 'PPO',
-                                    network_status: plan.network_status || 'in_network',
-                                    verification_required: plan.verification_required ?? true,
-                                    active: plan.active ?? true,
-                                  });
-                                  setInsuranceModalOpen(true);
-                                }}
-                                className="p-1 hover:text-purple-300 text-slate-400 transition cursor-pointer"
-                                title="Edit Plan"
-                              >
-                                <Edit2 className="h-3 w-3" />
-                              </button>
-                              <button
-                                onClick={() => {
-                                  setInsurancePlans(insurancePlans.filter((p) => p.id !== plan.id));
-                                }}
-                                className="p-1 hover:text-rose-400 text-slate-400 transition cursor-pointer"
-                                title="Delete Plan"
-                              >
-                                <Trash2 className="h-3 w-3" />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-
-                <button
-                  onClick={() => {
-                    setEditingPlan(null);
-                    setInsuranceForm({
-                      payer: '',
-                      plan_name: 'PPO',
-                      network_status: 'in_network',
-                      verification_required: true,
-                      active: true,
-                    });
-                    setInsuranceModalOpen(true);
-                  }}
-                  className="mt-3 w-full py-1 text-xs text-purple-400 hover:text-purple-300 font-medium flex items-center justify-center gap-1 border border-purple-500/20 hover:bg-purple-950/30 rounded-none transition cursor-pointer"
-                >
-                  <Plus className="h-3 w-3" /> Add Insurance Plan
-                </button>
-              </div>
-            )}
+            {isHealthcare && <div id="insurance">
+              <InsuranceSection t={t} callSettings={{ ...callSettings, business_type: selectedIndustry, insurance_plans: insurancePlans }}
+                updateInsurancePlan={(id, field, value) => setInsurancePlans((current) => current.map((plan) => plan.id === id ? { ...plan, [field]: value } : plan))}
+                addInsurancePlan={() => setInsurancePlans((current) => [...current, {
+                  id: `ins-${Date.now()}`, payer: '', plan_name: '', accepted: false, network_status: 'unknown',
+                  verification_required: true, active: true, aliases: [], notes: '',
+                }])}
+                removeInsurancePlan={(id) => setInsurancePlans((current) => current.filter((plan) => plan.id !== id))}
+              />
+            </div>}
 
             {isLawFirm && (
               <div id="legal" className="bg-[#14141f] border border-[#2e2640] rounded-none p-5 shadow-lg">
@@ -1374,7 +1263,7 @@ export default function AIReceptionist() {
                   <div className="p-3 bg-[#181827] border border-[#252538] rounded-none space-y-2">
                     <div className="font-medium text-slate-200">Active Practice Areas</div>
                     <div className="flex flex-wrap gap-1.5">
-                      {['Personal Injury', 'Family Law & Divorce', 'Business Law', 'Estate Planning', 'Criminal Defense'].map((area) => (
+                      {(conditionalData.practice_areas || []).map((area) => (
                         <span key={area} className="px-2 py-0.5 rounded-none bg-purple-950 text-purple-300 border border-purple-800 text-[11px]">
                           {area}
                         </span>
@@ -1413,19 +1302,19 @@ export default function AIReceptionist() {
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
                   <div className="p-3 bg-[#181827] rounded-none border border-[#26263a]">
                     <div className="text-slate-400">Service Radius</div>
-                    <div className="font-bold text-slate-100 text-sm mt-1">25 Miles</div>
+                    <div className="font-bold text-slate-100 text-sm mt-1">{conditionalData.service_radius_miles != null ? `${conditionalData.service_radius_miles} mi` : t('receptionist_not_configured')}</div>
                   </div>
                   <div className="p-3 bg-[#181827] rounded-none border border-[#26263a]">
                     <div className="text-slate-400">Diagnostic Fee</div>
-                    <div className="font-bold text-slate-100 text-sm mt-1">$89 (Waived)</div>
+                    <div className="font-bold text-slate-100 text-sm mt-1">{conditionalData.diagnostic_dispatch_fee || t('receptionist_not_configured')}</div>
                   </div>
                   <div className="p-3 bg-[#181827] rounded-none border border-[#26263a]">
                     <div className="text-slate-400">Emergency Dispatch</div>
-                    <div className="font-bold text-slate-100 text-sm mt-1">$149 Fee</div>
+                    <div className="font-bold text-slate-100 text-sm mt-1">{conditionalData.emergency_after_hours_fee || t('receptionist_not_configured')}</div>
                   </div>
                   <div className="p-3 bg-[#181827] rounded-none border border-[#26263a]">
                     <div className="text-slate-400">Primary ZIPs</div>
-                    <div className="font-bold text-slate-100 text-sm mt-1">10001 - 10016</div>
+                    <div className="font-bold text-slate-100 text-sm mt-1">{conditionalData.primary_zip_codes?.join(', ') || t('receptionist_not_configured')}</div>
                   </div>
                 </div>
               </div>
@@ -1445,15 +1334,15 @@ export default function AIReceptionist() {
                 <div className="grid grid-cols-3 gap-3 text-xs mt-3">
                   <div className="p-3 bg-[#181827] rounded-none border border-[#26263a]">
                     <div className="text-slate-400">Driver License Req</div>
-                    <div className="font-bold text-slate-100 text-sm mt-1">Yes (Before Test Drive)</div>
+                    <div className="font-bold text-slate-100 text-sm mt-1">{conditionalData.driver_license_required === true ? t('yes') : conditionalData.driver_license_required === false ? t('no') : t('receptionist_not_configured')}</div>
                   </div>
                   <div className="p-3 bg-[#181827] rounded-none border border-[#26263a]">
                     <div className="text-slate-400">Trade-In Appraisal</div>
-                    <div className="font-bold text-slate-100 text-sm mt-1">Physical Inspection</div>
+                    <div className="font-bold text-slate-100 text-sm mt-1">{conditionalData.trade_in_inspection_required || t('receptionist_not_configured')}</div>
                   </div>
                   <div className="p-3 bg-[#181827] rounded-none border border-[#26263a]">
                     <div className="text-slate-400">Min Age (Test Drive)</div>
-                    <div className="font-bold text-slate-100 text-sm mt-1">18+ with Insurance</div>
+                    <div className="font-bold text-slate-100 text-sm mt-1">{conditionalData.minimum_age_test_drive ?? t('receptionist_not_configured')}</div>
                   </div>
                 </div>
               </div>
@@ -1473,15 +1362,15 @@ export default function AIReceptionist() {
                 <div className="grid grid-cols-3 gap-3 text-xs mt-3">
                   <div className="p-3 bg-[#181827] rounded-none border border-[#26263a]">
                     <div className="text-slate-400">Tax Season Cutoff</div>
-                    <div className="font-bold text-slate-100 text-sm mt-1">April 15 / Oct 15</div>
+                    <div className="font-bold text-slate-100 text-sm mt-1">{conditionalData.tax_season_cutoff || t('receptionist_not_configured')}</div>
                   </div>
                   <div className="p-3 bg-[#181827] rounded-none border border-[#26263a]">
                     <div className="text-slate-400">IRS Notice Review</div>
-                    <div className="font-bold text-slate-100 text-sm mt-1">Priority Partner Queue</div>
+                    <div className="font-bold text-slate-100 text-sm mt-1">{conditionalData.irs_notice_route || t('receptionist_not_configured')}</div>
                   </div>
                   <div className="p-3 bg-[#181827] rounded-none border border-[#26263a]">
                     <div className="text-slate-400">Document Upload</div>
-                    <div className="font-bold text-slate-100 text-sm mt-1">Instant SMS Portal Link</div>
+                    <div className="font-bold text-slate-100 text-sm mt-1">{conditionalData.secure_portal_link || t('receptionist_not_configured')}</div>
                   </div>
                 </div>
               </div>
@@ -1501,65 +1390,25 @@ export default function AIReceptionist() {
               <p className="text-xs text-slate-400 mb-3">Where to send calls and how to handle them.</p>
 
               <div className="space-y-2 text-xs">
-                {[
-                  { intent: 'Appointment Requests', destination: 'Book directly in calendar', icon: Calendar },
-                  { intent: 'Billing / Insurance Questions', destination: 'Front Desk Team', icon: Users2 },
-                  { intent: 'Urgent / Emergency', destination: 'Transfer to office (protected flow)', icon: AlertCircle },
-                  { intent: 'All Other Inquiries', destination: 'AI handles or takes a message', icon: Bot },
-                ].map((route, i) => (
+                {(callSettings?.call_routing_rules || []).filter((rule) => rule.active !== false).map((route, i) => (
                   <div key={i} className="flex items-center justify-between p-2.5 rounded-none bg-[#181827] border border-[#262638]">
                     <div className="flex items-center gap-2 text-slate-300 font-medium">
-                      <route.icon className="h-3.5 w-3.5 text-purple-400" />
-                      <span>{route.intent}</span>
+                      <ArrowRight className="h-3.5 w-3.5 text-purple-400" />
+                      <span>{route.name}</span>
                     </div>
                     <div className="flex items-center gap-2 text-slate-400">
                       <ArrowRight size={13} className="text-purple-400" />
-                      <span className="text-purple-300 font-medium">{route.destination}</span>
+                      <span className="text-purple-300 font-medium">{route.notify_target || route.transfer_number || t('receptionist_not_configured')}</span>
                     </div>
                   </div>
                 ))}
               </div>
             </div>
 
-            {/* Row 6: Permissions (What the AI Can Do) */}
-            <div id="permissions" className="bg-[#14141f] border border-[#242436] rounded-none p-5 shadow-lg">
-              <div className="flex items-center justify-between mb-3">
-                <div className="flex items-center gap-2">
-                  <ShieldCheck className="h-4 w-4 text-purple-400" />
-                  <h3 className="font-semibold text-sm text-white">Permissions (What the AI Can Do)</h3>
-                </div>
-                <span className="text-[10px] px-2 py-0.5 rounded-none bg-emerald-950/80 text-emerald-300 border border-emerald-800 font-medium">
-                  <CheckCircle2 size={11} className="text-emerald-400 inline mr-1" />Configured
-                </span>
-              </div>
-              <p className="text-xs text-slate-400 mb-4">Control the specific capabilities the AI receptionist can perform.</p>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-x-8 gap-y-3 text-xs">
-                {[
-                  { key: 'schedule', label: 'Schedule Appointments' },
-                  { key: 'reschedule', label: 'Reschedule Appointments' },
-                  { key: 'cancel', label: 'Cancel Appointments' },
-                  { key: 'check_availability', label: 'Check Availability' },
-                  { key: 'send_sms', label: 'Send SMS / Text Messages' },
-                  { key: 'send_email', label: 'Send Emails' },
-                  { key: 'create_update_contacts', label: 'Create / Update Contacts' },
-                  { key: 'create_lead_new_only', label: 'Create Lead (New Prospects Only)' },
-                  { key: 'add_tasks_reminders', label: 'Add Tasks / Reminders' },
-                  { key: 'create_service_tickets', label: 'Create Service Tickets / Cases' },
-                  { key: 'send_payment_link', label: 'Send Secure Payment Link' },
-                  { key: 'transfer_calls_staff', label: 'Transfer Calls to Staff' },
-                ].map((item) => (
-                  <div key={item.key} className="flex items-center justify-between py-1">
-                    <span className="text-slate-300 font-medium">{item.label}</span>
-                    <button
-                      onClick={() => setPermissions({ ...permissions, [item.key]: !permissions[item.key] })}
-                      className={`w-9 h-5 rounded-none transition-colors relative cursor-pointer ${permissions[item.key] ? 'bg-purple-600' : 'bg-slate-700'}`}
-                    >
-                      <span className={`block w-3.5 h-3.5 rounded-none bg-white transition-transform ${permissions[item.key] ? 'translate-x-4' : 'translate-x-0.5'}`} />
-                    </button>
-                  </div>
-                ))}
-              </div>
+            <div id="permissions">
+              <PermissionsSection callSettings={callSettings} t={t} updateCapability={(key, value) =>
+                setCallSettings((current) => ({ ...current, ai_capabilities: { ...current?.ai_capabilities, [key]: value } }))
+              } />
             </div>
 
             {/* Row 7: Intents & Phrases */}
@@ -1762,89 +1611,13 @@ export default function AIReceptionist() {
 
                 <div className="mt-3 text-[11px] text-emerald-400 flex items-center gap-1.5">
                   <ShieldCheck className="h-3.5 w-3.5" />
-                  <span>PCI DSS Compliant Link Generation</span>
+                  <span>{t('receptionist_secure_payment_links')}</span>
                 </div>
               </div>
 
-              {/* Recording & Transcription */}
-              <div id="recording" className="bg-[#14141f] border border-[#242436] rounded-none p-5 shadow-lg">
-                <div className="flex items-center justify-between mb-3">
-                  <div className="flex items-center gap-2">
-                    <Disc className="h-4 w-4 text-purple-400" />
-                    <h3 className="font-semibold text-sm text-white">Recording & Transcription</h3>
-                  </div>
-                  <span className="text-[10px] px-2 py-0.5 rounded-none bg-emerald-950/80 text-emerald-300 border border-emerald-800 font-medium">
-                    <CheckCircle2 size={11} className="text-emerald-400 inline mr-1" />Configured
-                  </span>
-                </div>
-                <p className="text-xs text-slate-400 mb-3">Call recording and transcription settings.</p>
-
-                <div className="space-y-2 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="text-slate-300">Record calls (with disclosure)</span>
-                    <button
-                      onClick={() => setRecordingConfig({ ...recordingConfig, record_calls: !recordingConfig.record_calls })}
-                      className={`w-8 h-4 rounded-none transition-colors relative cursor-pointer ${recordingConfig.record_calls ? 'bg-purple-600' : 'bg-slate-700'}`}
-                    >
-                      <span className={`block w-3 h-3 rounded-none bg-white transition-transform ${recordingConfig.record_calls ? 'translate-x-4' : 'translate-x-0.5'}`} />
-                    </button>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-slate-300">Generate transcripts</span>
-                    <button
-                      onClick={() => setRecordingConfig({ ...recordingConfig, generate_transcripts: !recordingConfig.generate_transcripts })}
-                      className={`w-8 h-4 rounded-none transition-colors relative cursor-pointer ${recordingConfig.generate_transcripts ? 'bg-purple-600' : 'bg-slate-700'}`}
-                    >
-                      <span className={`block w-3 h-3 rounded-none bg-white transition-transform ${recordingConfig.generate_transcripts ? 'translate-x-4' : 'translate-x-0.5'}`} />
-                    </button>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-slate-300">Retention</span>
-                    <span className="text-purple-300 font-medium">365 days</span>
-                  </div>
-                  <div className="flex items-center gap-2 text-slate-300 pt-1">
-                    <Check className="h-3.5 w-3.5 text-emerald-400" />
-                    <span>Redact sensitive data (card, SSN, PHI)</span>
-                  </div>
-                </div>
-              </div>
-
-              {/* Consent & Outbound Calling */}
-              <div id="consent" className="bg-[#14141f] border border-[#242436] rounded-none p-5 shadow-lg">
-                <div className="flex items-center justify-between mb-3">
-                  <div className="flex items-center gap-2">
-                    <PhoneCall className="h-4 w-4 text-purple-400" />
-                    <h3 className="font-semibold text-sm text-white">Consent & Outbound Calling</h3>
-                  </div>
-                  <span className="text-[10px] px-2 py-0.5 rounded-none bg-emerald-950/80 text-emerald-300 border border-emerald-800 font-medium">
-                    <CheckCircle2 size={11} className="text-emerald-400 inline mr-1" />Configured
-                  </span>
-                </div>
-                <p className="text-xs text-slate-400 mb-3">Manage consent, outbound calls, and TCPA compliance.</p>
-
-                <div className="space-y-2 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="text-slate-300">Outbound calls</span>
-                    <span className="text-emerald-400 font-medium">Enabled</span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-slate-300">Call type</span>
-                    <span className="text-slate-400">Transactional, Follow-up, Reminder</span>
-                  </div>
-                  <div className="flex items-center justify-between">
-                    <span className="text-slate-300">Require consent before outbound</span>
-                    <button
-                      onClick={() => setConsentConfig({ ...consentConfig, require_consent: !consentConfig.require_consent })}
-                      className={`w-8 h-4 rounded-none transition-colors relative cursor-pointer ${consentConfig.require_consent ? 'bg-purple-600' : 'bg-slate-700'}`}
-                    >
-                      <span className={`block w-3 h-3 rounded-none bg-white transition-transform ${consentConfig.require_consent ? 'translate-x-4' : 'translate-x-0.5'}`} />
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-2 text-slate-300 pt-1">
-                    <Check className="h-3.5 w-3.5 text-emerald-400" />
-                    <span>Do-Not-Call / Opt-Out: Honor and suppress</span>
-                  </div>
-                </div>
+              <div id="recording" className="bg-[#14141f] border border-[#242436] p-5 shadow-lg">
+                <h3 className="font-semibold text-sm text-white">{t('receptionist_recording_disclosure')}</h3>
+                <p className="text-xs text-slate-400 mt-3">{t('receptionist_recording_policy')}</p>
               </div>
             </div>
 
@@ -1956,7 +1729,7 @@ export default function AIReceptionist() {
                         Test Result
                       </span>
                       <span className="text-[10px] px-2 py-0.5 rounded-none bg-emerald-950 text-emerald-300 border border-emerald-800 font-medium flex items-center gap-1">
-                        <Check className="h-3 w-3" /> Success
+                        <Info className="h-3 w-3" /> {t('receptionist_preview')}
                       </span>
                     </div>
 
@@ -2055,7 +1828,7 @@ export default function AIReceptionist() {
                     type="text"
                     value={testQueryInput}
                     onChange={(e) => setTestQueryInput(e.target.value)}
-                    placeholder={`Ask ${callSettings?.assistant_name || 'Sarah'} anything about ${activeBusinessName}...`}
+                    placeholder={`Ask ${callSettings?.assistant_name || t('receptionist_virtual_assistant')} anything about ${activeBusinessName}...`}
                     className="flex-1 bg-[#1c1c2b] text-white text-xs px-3 py-2.5 rounded-none border border-[#35354e] focus:outline-none focus:border-purple-500 placeholder:text-slate-500"
                   />
                   <button
@@ -2097,11 +1870,10 @@ export default function AIReceptionist() {
               <form onSubmit={handleSaveBusinessProfile} className="space-y-4 text-xs">
                 <div>
                   <label className="block text-slate-300 font-medium mb-1">
-                    Business Name <span className="text-rose-400">*</span>
+                    Business Name
                   </label>
                   <input
                     type="text"
-                    required
                     value={businessForm.business_name}
                     onChange={(e) => setBusinessForm({ ...businessForm, business_name: e.target.value })}
                     placeholder="e.g. Acme Legal Counsel, Sunrise Dental Clinic"
@@ -2173,8 +1945,8 @@ export default function AIReceptionist() {
                         onChange={(e) => setBusinessForm({ ...businessForm, start_hour: Number(e.target.value) })}
                         className="w-full bg-[#14141f] text-white px-2.5 py-1.5 rounded-none border border-[#35354e] focus:outline-none focus:border-purple-500 cursor-pointer"
                       >
-                        {[7, 8, 9, 10].map((h) => (
-                          <option key={h} value={h}>{h}:00 AM</option>
+                        {Array.from({ length: 24 }, (_, h) => h).map((h) => (
+                          <option key={h} value={h}>{formatHour(h)}</option>
                         ))}
                       </select>
                     </div>
@@ -2186,8 +1958,8 @@ export default function AIReceptionist() {
                         onChange={(e) => setBusinessForm({ ...businessForm, end_hour: Number(e.target.value) })}
                         className="w-full bg-[#14141f] text-white px-2.5 py-1.5 rounded-none border border-[#35354e] focus:outline-none focus:border-purple-500 cursor-pointer"
                       >
-                        {[16, 17, 18, 19, 20].map((h) => (
-                          <option key={h} value={h}>{h - 12}:00 PM</option>
+                        {Array.from({ length: 24 }, (_, h) => h + 1).map((h) => (
+                          <option key={h} value={h}>{formatHour(h)}{h === 24 ? ` (${t('hours_next_day')})` : ''}</option>
                         ))}
                       </select>
                     </div>
@@ -2260,7 +2032,7 @@ export default function AIReceptionist() {
                   <div className="flex flex-wrap gap-1.5">
                     {[
                       { tag: '{business}', label: 'Business Name', val: activeBusinessName },
-                      { tag: '{name}', label: 'AI Name', val: callSettings?.assistant_name || 'Sarah' },
+                      { tag: '{name}', label: 'AI Name', val: callSettings?.assistant_name || t('receptionist_virtual_assistant') },
                       { tag: '{hours}', label: 'Operating Hours', val: activeBusinessHours },
                       { tag: '{phone}', label: 'Phone', val: activeBusinessPhone },
                     ].map((v) => (
@@ -2282,7 +2054,7 @@ export default function AIReceptionist() {
                   <p className="text-xs italic text-slate-300 leading-relaxed">
                     "{inboundScriptText
                       .replace(/\{business\}/g, activeBusinessName)
-                      .replace(/\{name\}/g, callSettings?.assistant_name || 'Sarah')
+                      .replace(/\{name\}/g, callSettings?.assistant_name || t('receptionist_virtual_assistant'))
                       .replace(/\{hours\}/g, activeBusinessHours)
                       .replace(/\{phone\}/g, activeBusinessPhone)}"
                   </p>
@@ -2293,7 +2065,7 @@ export default function AIReceptionist() {
                 <button
                   type="button"
                   onClick={() => {
-                    setInboundScriptText(`Thank you for calling ${activeBusinessName}. This is our virtual receptionist ${callSettings?.assistant_name || 'Sarah'}. How can I assist you today?`);
+                    setInboundScriptText(`Thank you for calling ${activeBusinessName}. This is our virtual receptionist ${callSettings?.assistant_name || t('receptionist_virtual_assistant')}. How can I assist you today?`);
                   }}
                   className="text-xs text-slate-400 hover:text-purple-300 underline cursor-pointer"
                 >
@@ -2572,22 +2344,7 @@ export default function AIReceptionist() {
               </div>
 
               <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!serviceForm.name.trim()) return;
-                  if (editingService) {
-                    setServicesList(servicesList.map((s) => (s.id === editingService.id ? { ...s, ...serviceForm } : s)));
-                  } else {
-                    setServicesList([
-                      ...servicesList,
-                      {
-                        id: `serv_${Date.now()}`,
-                        ...serviceForm,
-                      },
-                    ]);
-                  }
-                  setServiceModalOpen(false);
-                }}
+                onSubmit={handleSaveService}
                 className="space-y-4 text-xs"
               >
                 <div>
@@ -2634,14 +2391,15 @@ export default function AIReceptionist() {
                 </div>
 
                 <div>
-                  <label className="block text-slate-300 font-medium mb-1">Assigned Provider / Role</label>
-                  <input
-                    type="text"
-                    value={serviceForm.provider_role}
-                    onChange={(e) => setServiceForm({ ...serviceForm, provider_role: e.target.value })}
-                    placeholder="e.g. Dentist (Any), Senior Litigator, Lead Tech"
-                    className="w-full bg-[#1b1b2a] text-white px-3 py-2 rounded-none border border-[#303046] focus:outline-none focus:border-purple-500"
-                  />
+                  <label htmlFor="service-providers" className="block text-slate-300 font-medium mb-1">{t('receptionist_eligible_providers')}</label>
+                  <select id="service-providers" multiple
+                    value={serviceForm.eligible_provider_ids || []}
+                    onChange={(e) => setServiceForm({ ...serviceForm, eligible_provider_ids: Array.from(e.target.selectedOptions, (option) => option.value) })}
+                    className="w-full bg-[#1b1b2a] text-white px-3 py-2 border border-[#303046]"
+                  >
+                    {staffList.filter((staff) => staff.active !== false).map((staff) => <option key={staff.id} value={staff.id}>{staff.name}</option>)}
+                  </select>
+                  <p className="text-slate-400 mt-1">{t('receptionist_eligible_providers_hint')}</p>
                 </div>
 
                 <div className="flex items-center justify-between p-2.5 bg-[#1b1b2a] border border-[#2b2b40]">
@@ -2700,59 +2458,7 @@ export default function AIReceptionist() {
               </div>
 
               <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!staffForm.name.trim()) return;
-                  const providerPayload = {
-                    name: staffForm.name.trim(),
-                    role_title: staffForm.role?.trim() || null,
-                    working_days: staffForm.working_days,
-                    working_hours: {
-                      start_hour: parseInt(staffForm.start_hour, 10),
-                      end_hour: parseInt(staffForm.end_hour, 10),
-                    },
-                  };
-
-                  if (editingStaff) {
-                    if (editingStaff.id && !editingStaff.id.toString().startsWith('staff_')) {
-                      smartflowApi.updateProvider(editingStaff.id, providerPayload).catch(console.error);
-                    }
-                    setStaffList(
-                      staffList.map((st) =>
-                        st.id === editingStaff.id
-                          ? {
-                              ...st,
-                              ...staffForm,
-                              working_hours: providerPayload.working_hours,
-                            }
-                          : st
-                      )
-                    );
-                  } else {
-                    const tempId = `staff_${Date.now()}`;
-                    smartflowApi
-                      .createProvider(providerPayload)
-                      .then((res) => {
-                        const created = res?.data?.data;
-                        if (created?.id) {
-                          setStaffList((prev) =>
-                            prev.map((item) => (item.id === tempId ? { ...item, id: created.id } : item))
-                          );
-                        }
-                      })
-                      .catch(console.error);
-
-                    setStaffList([
-                      ...staffList,
-                      {
-                        id: tempId,
-                        ...staffForm,
-                        working_hours: providerPayload.working_hours,
-                      },
-                    ]);
-                  }
-                  setStaffModalOpen(false);
-                }}
+                onSubmit={handleSaveStaff}
                 className="space-y-4 text-xs"
               >
                 <div>
@@ -2890,120 +2596,6 @@ export default function AIReceptionist() {
       </AnimatePresence>
 
       {/* ══════════════════════════════════════════════════════════════════════
-          7. ADD / EDIT INSURANCE PLAN MODAL
-          ══════════════════════════════════════════════════════════════════════ */}
-      <AnimatePresence>
-        {insuranceModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm">
-            <motion.div
-              initial={{ opacity: 0, scale: 0.96 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.96 }}
-              className="bg-[#151522] border border-[#2b2b40] rounded-none max-w-md w-full p-6 shadow-2xl space-y-4"
-            >
-              <div className="flex items-center justify-between pb-3 border-b border-[#252538]">
-                <div className="flex items-center gap-2">
-                  <ShieldCheck className="h-5 w-5 text-purple-400" />
-                  <h3 className="font-bold text-base text-white">
-                    {editingPlan ? 'Edit Insurance Plan' : 'Add Accepted Insurance Plan'}
-                  </h3>
-                </div>
-                <button onClick={() => setInsuranceModalOpen(false)} className="text-slate-400 hover:text-white cursor-pointer">
-                  <X className="h-5 w-5" />
-                </button>
-              </div>
-
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (!insuranceForm.payer.trim()) return;
-                  if (editingPlan) {
-                    setInsurancePlans(insurancePlans.map((p) => (p.id === editingPlan.id ? { ...p, ...insuranceForm } : p)));
-                  } else {
-                    setInsurancePlans([
-                      ...insurancePlans,
-                      {
-                        id: `ins_${Date.now()}`,
-                        ...insuranceForm,
-                      },
-                    ]);
-                  }
-                  setInsuranceModalOpen(false);
-                }}
-                className="space-y-4 text-xs"
-              >
-                <div>
-                  <label className="block text-slate-300 font-medium mb-1">
-                    Insurance Payer / Carrier <span className="text-rose-400">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={insuranceForm.payer}
-                    onChange={(e) => setInsuranceForm({ ...insuranceForm, payer: e.target.value })}
-                    placeholder="e.g. Delta Dental, Aetna, Blue Cross Blue Shield"
-                    className="w-full bg-[#1b1b2a] text-white px-3 py-2 rounded-none border border-[#303046] focus:outline-none focus:border-purple-500"
-                  />
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-slate-300 font-medium mb-1">Plan / Type</label>
-                    <input
-                      type="text"
-                      value={insuranceForm.plan_name}
-                      onChange={(e) => setInsuranceForm({ ...insuranceForm, plan_name: e.target.value })}
-                      placeholder="e.g. PPO, Premier, HMO"
-                      className="w-full bg-[#1b1b2a] text-white px-3 py-2 rounded-none border border-[#303046] focus:outline-none focus:border-purple-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-slate-300 font-medium mb-1">Network Status</label>
-                    <select
-                      value={insuranceForm.network_status}
-                      onChange={(e) => setInsuranceForm({ ...insuranceForm, network_status: e.target.value })}
-                      className="w-full bg-[#1b1b2a] text-white px-3 py-2 rounded-none border border-[#303046] focus:outline-none focus:border-purple-500 cursor-pointer"
-                    >
-                      <option value="in_network">In-Network</option>
-                      <option value="plan_dependent">Plan Dependent</option>
-                      <option value="out_of_network">Out-of-Network</option>
-                    </select>
-                  </div>
-                </div>
-
-                <div className="flex items-center justify-between p-2.5 bg-[#1b1b2a] border border-[#2b2b40]">
-                  <span className="text-slate-300">Requires Eligibility Verification</span>
-                  <input
-                    type="checkbox"
-                    checked={insuranceForm.verification_required}
-                    onChange={(e) => setInsuranceForm({ ...insuranceForm, verification_required: e.target.checked })}
-                    className="rounded-none text-purple-600 focus:ring-0 bg-[#14141f] border-[#35354e] cursor-pointer"
-                  />
-                </div>
-
-                <div className="pt-2 flex justify-end gap-2 border-t border-[#252538]">
-                  <button
-                    type="button"
-                    onClick={() => setInsuranceModalOpen(false)}
-                    className="px-4 py-2 rounded-none border border-[#35354e] hover:bg-[#202033] text-slate-300 font-medium text-xs transition cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    className="px-5 py-2 rounded-none bg-purple-600 hover:bg-purple-500 text-white font-medium text-xs transition cursor-pointer shadow-lg shadow-purple-900/40"
-                  >
-                    {editingPlan ? 'Save Plan' : 'Add Plan'}
-                  </button>
-                </div>
-              </form>
-            </motion.div>
-          </div>
-        )}
-      </AnimatePresence>
-
-      {/* ══════════════════════════════════════════════════════════════════════
           8. TEMPLATE PICKER MODAL
           ══════════════════════════════════════════════════════════════════════ */}
       <AnimatePresence>
@@ -3041,6 +2633,8 @@ export default function AIReceptionist() {
                   { key: 'Accounting / Bookkeeping Firm', name: 'Accounting & Tax Firm', icon: FileText, desc: 'Preloads tax return preparation, bookkeeping, IRS notices, and secure upload link.' },
                   { key: 'Real Estate Agency', name: 'Real Estate Agency', icon: Building, desc: 'Preloads property showings, buyer pre-qualifications, CMA home valuations, and open houses.' },
                   { key: 'Veterinary Clinic', name: 'Veterinary Clinic', icon: Heart, desc: 'Preloads pet wellness exams, vaccinations, Trupanion pet insurance, and emergency triage.' },
+                  { key: 'Apartment Complex', name: t('industry_apartment_complex'), icon: Building, desc: t('industry_apartment_summary') },
+                  { key: 'Consulting Firm', name: t('industry_consulting_firm'), icon: Briefcase, desc: t('industry_consulting_summary') },
                   { key: 'Other', name: 'General Business', icon: Briefcase, desc: 'Universal master template with appointment booking, lead capture, and FAQs.' },
                 ].map((tmpl) => {
                   const Icon = tmpl.icon;
@@ -3048,7 +2642,7 @@ export default function AIReceptionist() {
                     <button
                       key={tmpl.key}
                       onClick={() => {
-                        applyIndustryTemplate(tmpl.key, null, false);
+                        applyIndustryTemplate(tmpl.key, null, true);
                         setTemplateModalOpen(false);
                       }}
                       className={`p-3.5 rounded-none border text-left transition flex flex-col justify-between cursor-pointer ${
