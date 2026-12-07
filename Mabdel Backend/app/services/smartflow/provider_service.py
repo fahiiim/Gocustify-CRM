@@ -120,11 +120,12 @@ class ProviderService(SmartFlowBase):
             "user_id": user_id,
             "name": payload["name"].strip(),
             "duration_minutes": int(payload["duration_minutes"]),
+            "price": (payload.get("price") or "").strip() or None,
             # Unset (None/empty) means "any provider can perform this type" - the
             # original, still-default behavior.
             "eligible_provider_ids": await self._validate_resource_ids(user_id, self.db.providers, payload.get("eligible_provider_ids"), "PROVIDER_NOT_FOUND"),
             "eligible_location_ids": await self._validate_resource_ids(user_id, self.db.business_locations, payload.get("eligible_location_ids"), "LOCATION_NOT_FOUND"),
-            "active": True,
+            "active": payload.get("active", True),
             "created_at": now,
             "updated_at": now,
         }
@@ -139,6 +140,8 @@ class ProviderService(SmartFlowBase):
             clean_updates["name"] = clean_updates["name"].strip()
         if "duration_minutes" in clean_updates:
             clean_updates["duration_minutes"] = int(clean_updates["duration_minutes"])
+        if "price" in updates:
+            clean_updates["price"] = (updates["price"] or "").strip() or None
         if "eligible_provider_ids" in updates:  # explicit None/[] is meaningful: open to any provider again
             clean_updates["eligible_provider_ids"] = await self._validate_resource_ids(user_id, self.db.providers, updates["eligible_provider_ids"], "PROVIDER_NOT_FOUND")
         if "eligible_location_ids" in updates:
