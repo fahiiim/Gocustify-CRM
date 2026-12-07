@@ -111,6 +111,7 @@ MAX_KNOWLEDGE_CHARS = 8000
 MAX_POLICY_CHARS = 500
 HANGUP_AFTER_GOODBYE_PAD_SECONDS = 0.6
 SESSION_HANDSHAKE_SECONDS = 4.0
+SESSION_STARTUP_SECONDS = 8.0
 GREETING_MAX_SECONDS = 30.0  # a greeting that never reports done must not mute the caller all call
 WATCH_INTERVAL_SECONDS = 2.0
 HARD_STOP_GRACE_SECONDS = 20.0
@@ -432,6 +433,7 @@ class RealtimeReceptionist(AIPhoneAgent):
         self.call_control = call_control or CallService()
         self.openai = None
         self._connect_lock = asyncio.Lock()
+        self._connect_attempted = False
         self.reader_task: asyncio.Task | None = None
         self.ai_actions: list[dict] = []
         self.emergency_escalated = False
@@ -480,17 +482,21 @@ class RealtimeReceptionist(AIPhoneAgent):
         async with self._connect_lock:
             if self.openai is not None:
                 return True
+            if self._connect_attempted:
+                return False
+            self._connect_attempted = True
             socket = None
             try:
-                socket = await self._open_socket()
-                call_settings = await self._get_call_settings()
-                await socket.send(json.dumps({"type": "session.update", "session": await self.session_config(call_settings)}))
-                # Only go live once OpenAI has accepted the configuration. A rejected
-                # session.update used to be ignored, so the call ran on the default audio
-                # format with no instructions or tools.
-                await self._await_session_ready(socket)
-                self.openai = socket
-                return True
+                async with asyncio.timeout(SESSION_STARTUP_SECONDS):
+                    socket = await self._open_socket()
+                    call_settings = await self._get_call_settings()
+                    await socket.send(json.dumps({"type": "session.update", "session": await self.session_config(call_settings)}))
+                    # Only go live once OpenAI has accepted the configuration. A rejected
+                    # session.update used to be ignored, so the call ran on the default audio
+                    # format with no instructions or tools.
+                    await self._await_session_ready(socket)
+                    self.openai = socket
+                    return True
             except Exception:
                 logger.warning("Call %s: Realtime session could not start - falling back to classic", self.call_id, exc_info=True)
                 if socket is not None:
@@ -681,7 +687,11 @@ class RealtimeReceptionist(AIPhoneAgent):
                     prov_strs.append(f"{p['name']}{desc}")
                 lines.append("PROVIDERS: " + ", ".join(prov_strs))
             if appointment_types:
-                lines.append("APPOINTMENT TYPES: " + ", ".join(f"{t['name']} ({t['duration_minutes']} min)" for t in appointment_types))
+                lines.append("APPOINTMENT TYPES: " + ", ".join(
+                    f"{t['name']} ({t['duration_minutes']} min)"
+                    + (f"; configured price: {t['price']}" if t.get("price") and cap_pricing == "ai_allowed" else "")
+                    for t in appointment_types
+                ))
             if locations:
                 lines.append("LOCATIONS: " + ", ".join(location["name"] for location in locations))
             if lines:
