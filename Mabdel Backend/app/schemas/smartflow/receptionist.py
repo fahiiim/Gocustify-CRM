@@ -63,6 +63,8 @@ class ProviderUpdateRequest(BaseModel):
 class AppointmentTypeCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     duration_minutes: int = Field(ge=5, le=480)
+    price: str | None = Field(default=None, max_length=100)
+    active: bool = True
     # When empty/unset, any provider can perform this type (today's behavior,
     # unchanged) - set to restrict it to specific providers only.
     eligible_provider_ids: list[str] | None = Field(default=None, max_length=50)
@@ -73,6 +75,7 @@ class AppointmentTypeCreateRequest(BaseModel):
 class AppointmentTypeUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
     duration_minutes: int | None = Field(default=None, ge=5, le=480)
+    price: str | None = Field(default=None, max_length=100)
     active: bool | None = None
     eligible_provider_ids: list[str] | None = Field(default=None, max_length=50)
 
