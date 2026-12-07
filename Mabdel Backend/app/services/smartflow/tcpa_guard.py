@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import re
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Tuple
 
 from app.core.exceptions import AppException
+from app.utils.helpers import utc_now
 
 # Common US/Canada Area Code to IANA Timezone mapping
 AREA_CODE_TIMEZONES: dict[str, str] = {
@@ -53,11 +54,19 @@ AREA_CODE_TIMEZONES: dict[str, str] = {
 
 
 def resolve_recipient_timezone(phone_number: str | None, default_tz: str = "America/New_York") -> str:
-    """Extract area code from phone number (E.164 or national format) and resolve recipient timezone."""
+    """Resolve supported numbering plans without treating Bangladesh as a US area code."""
     if not phone_number:
         return default_tz
 
     digits = re.sub(r"\D", "", phone_number)
+    if digits.startswith("00"):
+        digits = digits[2:]
+
+    # Bangladesh uses one timezone. Recognize the country code before checking
+    # NANP area codes; a local ten-digit number beginning with 880 is ambiguous.
+    if digits.startswith("880") and 11 <= len(digits) <= 13:
+        return "Asia/Dhaka"
+
     # North American numbers: 1 + 10 digits or 10 digits
     if len(digits) == 11 and digits.startswith("1"):
         area_code = digits[1:4]
@@ -78,19 +87,15 @@ def is_tcpa_quiet_hours(
     Evaluates whether the given moment falls within TCPA quiet hours (before 8:00 AM or after 9:00 PM local time).
     Returns (is_quiet_hours, reason).
     """
-    tz_name = recipient_timezone or resolve_recipient_timezone(phone_number)
+    inferred_tz = resolve_recipient_timezone(phone_number)
+    tz_name = recipient_timezone or inferred_tz
     try:
         tz = ZoneInfo(tz_name)
-    except Exception:
-        tz = ZoneInfo("America/New_York")
+    except (ZoneInfoNotFoundError, ValueError):
+        tz_name = inferred_tz
+        tz = ZoneInfo(tz_name)
 
-    import os
-    now_utc = check_time
-    if now_utc is None:
-        if os.environ.get("PYTEST_CURRENT_TEST") and "test_tcpa" not in os.environ.get("PYTEST_CURRENT_TEST", ""):
-            now_utc = datetime(2026, 11, 25, 17, 0, tzinfo=timezone.utc)
-        else:
-            now_utc = datetime.now(timezone.utc)
+    now_utc = check_time if check_time is not None else utc_now()
     if now_utc.tzinfo is None:
         now_utc = now_utc.replace(tzinfo=timezone.utc)
 

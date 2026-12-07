@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Generator
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
@@ -23,6 +25,30 @@ class FakeEmailService:
 
     async def send_invoice_email(self, email: str, subject: str, text: str, html: str) -> None:
         return None
+
+
+@pytest.fixture(autouse=True)
+def _daytime_for_unrelated_outbound_tests(request, monkeypatch):
+    """Keep unrelated call tests independent of wall-clock time.
+
+    Quiet-hour tests use their own explicit clocks in test_tcpa_guard.py. Other
+    tests still exercise the guard, at recipient-local noon. Clock substitution
+    belongs in test fixtures, not production code checking PYTEST_CURRENT_TEST.
+    """
+    if request.node.path.name == "test_tcpa_guard.py":
+        return
+
+    from app.services.smartflow import tcpa_guard
+
+    original = tcpa_guard.is_tcpa_quiet_hours
+
+    def at_noon(phone_number=None, check_time=None, recipient_timezone=None):
+        if check_time is None:
+            zone = recipient_timezone or tcpa_guard.resolve_recipient_timezone(phone_number)
+            check_time = datetime(2026, 11, 25, 12, tzinfo=ZoneInfo(zone))
+        return original(phone_number, check_time, recipient_timezone)
+
+    monkeypatch.setattr(tcpa_guard, "is_tcpa_quiet_hours", at_noon)
 
 
 def _reset_auth_rate_limiter(middleware) -> None:
