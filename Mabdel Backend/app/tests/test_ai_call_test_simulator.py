@@ -194,3 +194,32 @@ def test_starting_a_test_session_requires_calls_manage(client, mock_db):
     headers, _ = _owner_with_org(client, mock_db, "aitest-staff@example.com", role="staff")
     response = client.post("/api/v1/smartflow/ai-call-settings/test/start", headers=headers)
     assert response.status_code == 403, response.text
+
+
+@pytest.mark.parametrize("response", [None, "error"])
+def test_failed_simulator_never_fabricates_insurance_acceptance_or_available_slots(client, mock_db, monkeypatch, response):
+    from app.services.ai_phone_agent import AIPhoneAgent
+
+    async def failed(*args):
+        if response == "error":
+            raise RuntimeError("Provider unavailable")
+        return None
+
+    monkeypatch.setattr(AIPhoneAgent, "_advance_conversation", failed)
+    headers, _ = _owner_with_org(client, mock_db, f"aitest-failure-{str(response).lower()}@example.com")
+    session_id = client.post("/api/v1/smartflow/ai-call-settings/test/start", headers=headers).json()["data"]["session_id"]
+    result = client.post(f"/api/v1/smartflow/ai-call-settings/test/{session_id}/message", headers=headers,
+                         json={"message": "Do you accept Aetna and can I book tomorrow?"})
+    assert result.status_code == 503
+    assert "in-network" not in result.text and "10:00 AM" not in result.text
+
+
+def test_preview_diagnostics_never_claim_a_calendar_or_insurance_lookup_from_words_alone(client, mock_db):
+    headers, _ = _owner_with_org(client, mock_db, "aitest-diagnostics@example.com")
+    session_id = client.post("/api/v1/smartflow/ai-call-settings/test/start", headers=headers).json()["data"]["session_id"]
+    result = client.post(f"/api/v1/smartflow/ai-call-settings/test/{session_id}/message", headers=headers,
+                         json={"message": "I'd like an appointment"})
+    assert result.status_code == 200
+    data = result.json()["data"]
+    assert data["action_taken"] == "No live action performed"
+    assert "Slot available" not in data["backend_lookup"]
