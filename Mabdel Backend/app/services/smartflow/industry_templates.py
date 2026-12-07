@@ -12,9 +12,11 @@ Active Verticals (Retained per Master Spec):
 - Car Dealership
 - Accounting / Bookkeeping Firm
 - Veterinary Clinic (legacy compatibility)
+- Apartment Complex
+- Consulting Firm
 - Other / General Business (Universal fallback)
 
-Removed / Deprecated Verticals per Master Spec (Pages 217-220):
+Removed / Deprecated Verticals per the red-marked sections of the client PDF:
 - Restaurant (REMOVED)
 - Auto Repair Shop (REMOVED - Car Dealership retained)
 - Fitness Studio / Gym (REMOVED)
@@ -178,6 +180,39 @@ INDUSTRY_TEMPLATES: dict[str, dict] = {
         "emergency_keywords": ["trouble breathing", "severe bleeding", "seizure", "serious trauma", "poisoning"],
         "safety_restrictions": ["diagnose a veterinary condition", "prescribe or change medication"],
     },
+    "Apartment Complex": {
+        "supported_intents": [
+            "NEW_PROSPECT", "EXISTING_RESIDENT", "APARTMENT_AVAILABILITY", "TOUR_REQUEST",
+            "APPOINTMENT_SCHEDULE", "APPOINTMENT_RESCHEDULE", "APPOINTMENT_CANCEL",
+            "APPOINTMENT_CONFIRM", "LEASE_QUESTION", "MAINTENANCE_REQUEST", "BILLING",
+            "PAYMENT_REQUEST", "DOCUMENT_REQUEST", "TAKE_MESSAGE", "CALLBACK_REQUEST",
+            "HUMAN_TRANSFER", "BUSINESS_HOURS", "LOCATION",
+        ],
+        "emergency_keywords": ["fire", "gas smell", "carbon monoxide", "flooding"],
+        "safety_restrictions": [
+            "invent unit availability, rent, fees, lease terms, or maintenance status",
+            "make housing eligibility decisions or provide discriminatory housing answers",
+            "agree to or amend a lease on behalf of the business",
+        ],
+    },
+    "Consulting Firm": {
+        "supported_intents": [
+            "NEW_LEAD", "EXISTING_CLIENT", "CONSULTATION_REQUEST", "SERVICE_INQUIRY",
+            "CONSULTANT_REQUEST", "APPOINTMENT_SCHEDULE", "APPOINTMENT_RESCHEDULE",
+            "APPOINTMENT_CANCEL", "APPOINTMENT_CONFIRM", "PROJECT_STATUS", "PROPOSAL_REQUEST",
+            "PROPOSAL_STATUS", "CONTRACT_QUESTION", "DOCUMENT_REQUEST", "PRICING", "BILLING",
+            "PAYMENT_REQUEST", "TAKE_MESSAGE", "CALLBACK_REQUEST", "HUMAN_TRANSFER", "UNKNOWN_INTENT",
+            "STRATEGY_CONSULTING", "MANAGEMENT_CONSULTING", "OPERATIONS_CONSULTING",
+            "MARKETING_CONSULTING", "IT_CONSULTING", "HR_CONSULTING", "ENGINEERING_CONSULTING",
+            "FINANCIAL_CONSULTING", "CUSTOM_CONSULTING_SERVICE",
+        ],
+        "emergency_keywords": [],
+        "safety_restrictions": [
+            "invent services, pricing, project status, results, or deadlines",
+            "create unauthorized proposals or agree to contract terms",
+            "give personalized legal, medical, tax, or investment advice",
+        ],
+    },
     UNRECOGNIZED_BUSINESS_TYPE_FALLBACK: {
         "supported_intents": [
             "GENERAL_INQUIRY", "NEW_CUSTOMER", "EXISTING_CUSTOMER", "APPOINTMENT_SCHEDULE",
@@ -199,6 +234,10 @@ def normalize_industry_key(business_type: str | None) -> str:
     if raw in INDUSTRY_TEMPLATES:
         return raw
     lowered = raw.lower()
+    if "apartment" in lowered:
+        return "Apartment Complex"
+    if "consult" in lowered:
+        return "Consulting Firm"
     if "dent" in lowered:
         return "Dental Clinic"
     if "medic" in lowered or "doctor" in lowered or "physician" in lowered:
@@ -213,7 +252,7 @@ def normalize_industry_key(business_type: str | None) -> str:
         return "Real Estate Agency"
     if "home" in lowered or "plumb" in lowered or "hvac" in lowered or "electric" in lowered or "roof" in lowered:
         return "Home Services (Plumbing, Electrical, HVAC)"
-    if "deal" in lowered or "car" in lowered or "auto" in lowered:
+    if "dealership" in lowered or "car dealer" in lowered or "auto dealer" in lowered:
         return "Car Dealership"
     if "account" in lowered or "bookkeep" in lowered or "cpa" in lowered or "tax" in lowered:
         return "Accounting / Bookkeeping Firm"
@@ -232,7 +271,7 @@ def get_industry_template(business_type: str | None) -> dict:
     return INDUSTRY_TEMPLATES[business_type]
 
 
-INSURANCE_ELIGIBLE_BUSINESS_TYPES = {"Dental Clinic", "Medical Clinic", "Chiropractor", "Wellness Center"}
+INSURANCE_ELIGIBLE_BUSINESS_TYPES = {"Dental Clinic", "Medical Clinic", "Chiropractor"}
 
 INSURANCE_RECOGNITION_DICTIONARY: dict[str, list[str]] = {
     "Dental Clinic": [
@@ -700,6 +739,19 @@ INDUSTRY_PRESETS: dict[str, dict] = {
         ],
     },
 }
+
+
+for _key, _summary in {
+    "Apartment Complex": "Leasing tours, resident inquiries, and maintenance routing; use only configured property data.",
+    "Consulting Firm": "Consultations, proposals, project inquiries, and routing to configured consultants.",
+}.items():
+    INDUSTRY_PRESETS[_key] = {
+        "display_name": _key, "summary": _summary, "conditional_kind": "general",
+        "inbound_greeting": "Thank you for calling {business}. How can I help you today?",
+        "outbound_greeting": "Hello {first_name}, this is {business} following up on your request. Is now a good time?",
+        "services": [], "staff": [], "insurance_plans": [], "conditional_data": {},
+        "custom_phrases": [], "sample_test_queries": [], "routing_rules": [],
+    }
 
 
 def get_industry_preset(business_type: str | None) -> dict:
