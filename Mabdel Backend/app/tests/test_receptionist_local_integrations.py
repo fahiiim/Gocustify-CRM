@@ -56,7 +56,7 @@ def test_failed_approved_delivery_cannot_be_replayed_by_review_retry(client, moc
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("fallback", ["timeout", "bridge_failure"])
+@pytest.mark.parametrize("fallback", ["timeout", "no_answer", "bridge_failure"])
 @pytest.mark.parametrize("permission", ["disabled", "human_approval_required", "ai_allowed"])
 def test_real_browser_fallback_handlers_apply_answer_permission_once(client, mock_db, monkeypatch, fallback, permission):
     owner = _business(client, mock_db, monkeypatch, f"browser-{fallback}-{permission}@example.com", ai_capabilities={"answer_calls": permission})
@@ -76,8 +76,8 @@ def test_real_browser_fallback_handlers_apply_answer_permission_once(client, moc
         call_routes.pending_browser_rings[browser_id] = inbound_id
         try:
             for _ in range(2):
-                if fallback == "timeout":
-                    await call_routes._handle_browser_ring_hangup(browser_id, SimpleNamespace(hangup_cause="timeout"), SmartFlowService(mock_db))
+                if fallback in {"timeout", "no_answer"}:
+                    await call_routes._handle_browser_ring_hangup(browser_id, SimpleNamespace(hangup_cause=fallback), SmartFlowService(mock_db))
                 else:
                     await call_routes._handle_browser_ring_answered(browser_id, SmartFlowService(mock_db))
             assert answers == ([inbound_id] if permission == "ai_allowed" else [])
