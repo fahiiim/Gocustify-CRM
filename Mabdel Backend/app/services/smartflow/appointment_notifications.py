@@ -12,6 +12,7 @@ import logging
 from datetime import datetime, timezone
 
 from bson import ObjectId
+from pymongo import ReturnDocument
 
 from app.utils.helpers import utc_now
 
@@ -204,6 +205,62 @@ class AppointmentNotifier(ConversationService):
         except Exception:
             logger.warning("Could not queue the %s appointment text", kind, exc_info=True)
             return None
+
+    async def notify_call_summary(self, owner_user_id: str, *, call_log: dict, phone: str | None, text: str) -> str | None:
+        """One customer summary per call, through the normal SMS delivery path."""
+        number = self._normalize_phone_value(phone or "")
+        if not number or not call_log.get("_id") or not text.strip():
+            return None
+        key = {"_id": call_log["_id"], "user_id": owner_user_id}
+        claimed = await self.db.call_logs.find_one_and_update(
+            {**key, "summary_sms_status": {"$nin": ["sending", "sent", "delivered", "blocked"]}},
+            {"$set": {"summary_sms_status": "sending"}}, return_document=ReturnDocument.AFTER,
+        )
+        if not claimed:
+            return None
+        result = {"summary_sms_status": "failed"}
+        try:
+            owner = await self._get_user_document(owner_user_id)
+            organization_id = await self._resolve_organization_id(owner_user_id)
+            org = await self.db.organizations.find_one({"organization_id": organization_id}) if organization_id else None
+            if not ((org or {}).get("ai_call_settings") or {}).get("sms_confirmations_enabled", True):
+                result = {"summary_sms_status": "blocked", "summary_sms_error": "SMS confirmations are disabled."}
+                return None
+            business = await self._resolve_business_name(owner_user_id, owner, org, fallback="Your business")
+            content = f"{business}: Call summary: {text.strip()}"[:1200]
+            if not call_log.get("ai_audio_error") and (call_log.get("ai_summary") or {}).get("status") == "generated" and (
+                call_log.get("direction") == "outbound" or call_log.get("call_type") == "outbound"
+            ):
+                from .ai_call_settings_service import AICallSettingsService
+
+                purposes = AICallSettingsService.merge_settings((org or {}).get("ai_call_settings"))["outbound_call_purposes"]
+                purpose = next((item for item in purposes if item.get("id") == call_log.get("purpose") and item.get("active", True)), {})
+                if purpose.get("follow_up_sms"):
+                    try:
+                        content = (content + "\n" + purpose["follow_up_sms"].format(business=business))[:1200]
+                    except (KeyError, IndexError, ValueError):
+                        logger.warning("Ignoring an invalid outbound follow-up template; the call summary will still be sent")
+            if not await self._sms_allowed(owner_user_id, organization_id, number, call_log.get("contact_name"), content):
+                result = {"summary_sms_status": "blocked", "summary_sms_error": "SMS permission is disabled or awaiting approval."}
+                return None
+            conversation_id, contact_id = await self._sms_thread(owner_user_id, organization_id, number, call_log.get("contact_name"))
+            message = await self.create_message(owner_user_id, {
+                "conversation_id": conversation_id, "contact_id": contact_id,
+                "platform": "sms", "direction": "outbound", "content": content,
+                "automated": True, "_await_delivery": True,
+            })
+            if message.get("status") == "failed":
+                result["summary_sms_error"] = message.get("delivery_error") or "SMS delivery failed."
+                return None
+            result = {"summary_sms_status": "sent", "summary_sms_message_id": message["id"], "summary_sms_error": None,
+                      "summary_sms_provider_id": message.get("provider_message_id"), "followup_sms_sent": True}
+            return message["id"]
+        except Exception as exc:
+            result["summary_sms_error"] = str(exc)[:300]
+            logger.warning("Could not send the call summary text", exc_info=True)
+            return None
+        finally:
+            await self.db.call_logs.update_one(key, {"$set": result})
 
     async def notify_outbound_followup(
         self, owner_user_id: str, *, phone: str | None, name: str | None, template: str
