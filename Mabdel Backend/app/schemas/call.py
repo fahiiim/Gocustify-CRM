@@ -30,6 +30,7 @@ class TelnyxWebhookPayload(BaseModel):
     state: str | None = None
     hangup_cause: str | None = None
     hangup_source: str | None = None
+    failure_reason: str | None = None
     call_duration_secs: int | None = None
     recording_urls: dict[str, Any] | None = None
     # call.dtmf.received carries one keypad digit per event. DTMF is RFC 2833
