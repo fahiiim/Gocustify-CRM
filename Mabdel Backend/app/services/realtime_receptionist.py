@@ -112,6 +112,7 @@ MAX_POLICY_CHARS = 500
 HANGUP_AFTER_GOODBYE_PAD_SECONDS = 0.6
 SESSION_HANDSHAKE_SECONDS = 4.0
 SESSION_STARTUP_SECONDS = 8.0
+FIRST_AUDIO_TIMEOUT_SECONDS = 10.0
 GREETING_MAX_SECONDS = 30.0  # a greeting that never reports done must not mute the caller all call
 WATCH_INTERVAL_SECONDS = 2.0
 HARD_STOP_GRACE_SECONDS = 20.0
@@ -497,6 +498,10 @@ class RealtimeReceptionist(AIPhoneAgent):
                     await self._await_session_ready(socket)
                     self.openai = socket
                     return True
+            except asyncio.CancelledError:
+                if socket is not None:
+                    await socket.close()
+                raise
             except Exception:
                 logger.warning("Call %s: Realtime session could not start - falling back to classic", self.call_id, exc_info=True)
                 if socket is not None:
@@ -943,18 +948,25 @@ class RealtimeReceptionist(AIPhoneAgent):
         await self._say_greeting(use_custom=False)
 
     async def _send_openai(self, event: dict) -> bool:
-        if self.openai is None or self.closed:
+        if self.openai is None or self.closed or self.audio_failure_reason:
             return False
         try:
             await self.openai.send(json.dumps(event))
             return True
         except Exception:
             logger.warning("Call %s: could not send %s to OpenAI", self.call_id, event.get("type"), exc_info=True)
+            await self.fail_audio("The OpenAI Realtime connection could not accept audio or responses.")
             return False
 
-    async def _send_telnyx(self, message: dict) -> None:
-        if self.send_callback is not None:
+    async def _send_telnyx(self, message: dict) -> bool:
+        if self.send_callback is None or self.audio_failure_reason:
+            return False
+        try:
             await self.send_callback(message)
+            return True
+        except Exception:
+            await self.fail_audio("The Telnyx media connection could not accept AI audio.")
+            return False
 
     async def _request_response(self, payload: dict | None = None, *, greeting: bool = False) -> None:
         """Ask the model to speak - now if it is idle, otherwise as soon as it is."""
@@ -1011,6 +1023,9 @@ class RealtimeReceptionist(AIPhoneAgent):
         except Exception:
             if not self.closed:
                 logger.warning("Call %s: Realtime session ended unexpectedly", self.call_id, exc_info=True)
+        finally:
+            if not self.closed and not self.pending_hangup and not self.transferring:
+                await self.fail_audio("The OpenAI Realtime connection ended before the call finished.")
 
     def _note_caller_activity(self) -> None:
         self.last_activity = time.monotonic()
@@ -1027,6 +1042,9 @@ class RealtimeReceptionist(AIPhoneAgent):
             delta = event.get("delta") or ""
             if not delta:
                 return
+            # Only "event" and "media" - Telnyx drops the stream on any extra key.
+            if not await self._send_telnyx({"event": "media", "media": {"payload": delta}}):
+                return
             now = time.monotonic()
             if self.media_to_first_audio_ms is None:
                 self.media_to_first_audio_ms = max(0, round((now - self.call_started_at) * 1000))
@@ -1039,8 +1057,6 @@ class RealtimeReceptionist(AIPhoneAgent):
             chunk_ms = (len(delta) * 3 // 4) // PCMU_BYTES_PER_MS
             self.audio_ms_sent += chunk_ms
             self.playout_ends_at = max(self.playout_ends_at, now) + chunk_ms / 1000
-            # Only "event" and "media" - Telnyx drops the stream on any extra key.
-            await self._send_telnyx({"event": "media", "media": {"payload": delta}})
         elif kind == "input_audio_buffer.speech_started":
             self._note_caller_activity()
             await self._interrupt_playback()
@@ -1074,6 +1090,10 @@ class RealtimeReceptionist(AIPhoneAgent):
 
     async def _on_response_done(self, response: dict) -> None:
         self.response_active = False
+        if response.get("status") == "failed":
+            error = (response.get("status_details") or {}).get("error") or {}
+            await self.fail_audio(f"OpenAI response failed: {error.get('code') or error.get('type') or 'unknown error'}")
+            return
         if self.greeting_in_progress and self.greeting_response_id is not None and response.get("id") == self.greeting_response_id:
             self.greeting_in_progress = False
             # Drop anything captured while the greeting played.
@@ -1133,6 +1153,11 @@ class RealtimeReceptionist(AIPhoneAgent):
             while not self.closed:
                 await asyncio.sleep(WATCH_INTERVAL_SECONDS)
                 now = time.monotonic()
+                if self.audio_failure_reason:
+                    return
+                if self.media_to_first_audio_ms is None and now - self.call_started_at > FIRST_AUDIO_TIMEOUT_SECONDS:
+                    await self.fail_audio("No AI audio was produced before the greeting deadline.")
+                    return
                 if now - self.call_started_at > settings.AI_CALL_MAX_SECONDS:
                     await self._end_for_time_limit()
                     return
@@ -2197,9 +2222,10 @@ class RealtimeReceptionist(AIPhoneAgent):
 
     async def close(self) -> None:
         self.closed = True
-        for task in (self.reader_task, self.watch_task, *self._tasks):
-            if task:
-                task.cancel()
+        tasks = [task for task in (self.reader_task, self.watch_task, *self._tasks) if task and task is not asyncio.current_task()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         if self.openai is not None:
             try:
                 await self.openai.close()
