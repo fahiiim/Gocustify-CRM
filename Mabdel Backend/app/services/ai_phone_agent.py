@@ -9,6 +9,7 @@ import wave
 import io
 
 from app.services.gocustify_ai_service import GoCustifyAIService
+from app.core.exceptions import AppException
 from app.services.smartflow_service import SmartFlowService
 from app.services import call_phrases
 from app.services.call_phrases import phrase, matches_any
@@ -570,13 +571,18 @@ class AIPhoneAgent:
 
         tasks = [asyncio.create_task(produce(s, q)) for s, q in zip(sentences, queues)]
         try:
-            for queue in queues:
+            for queue, task in zip(queues, tasks):
                 while (chunk := await queue.get()) is not None:
                     yield chunk
+                # A producer always closes its queue, including on API failure.
+                # Await it so a quota/authentication error is not mistaken for
+                # an empty but successful speech stream.
+                await task
         finally:
             # Barge-in / hangup: stop rendering sentences nobody will hear.
             for task in tasks:
                 task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _speak_unlocked(self, text: str, send_callback: Callable) -> bool:
         """Synthesizes and streams `text` to the caller as audio arrives from OpenAI,
@@ -589,10 +595,14 @@ class AIPhoneAgent:
         that branch is rare enough that latency doesn't matter there) and flags the
         call to hang up rather than leaving the caller on dead air indefinitely."""
         voice_id = (await self._get_call_settings()).get("voice_id")
-        sent_any = await self._stream_pcm_to_telnyx(text, voice_id, send_callback)
-        if not sent_any:
-            logger.warning("Call %s: TTS streaming produced no audio, retrying once", self.call_id)
+        try:
             sent_any = await self._stream_pcm_to_telnyx(text, voice_id, send_callback)
+            if not sent_any:
+                logger.warning("Call %s: TTS streaming produced no audio, retrying once", self.call_id)
+                sent_any = await self._stream_pcm_to_telnyx(text, voice_id, send_callback)
+        except AppException as exc:
+            await self.fail_audio(f"{exc.code}: {exc.message}")
+            return False
 
         if sent_any:
             self.consecutive_failures = 0
