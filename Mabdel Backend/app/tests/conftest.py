@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Generator
 from datetime import datetime
+from functools import wraps
 from zoneinfo import ZoneInfo
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -25,6 +27,39 @@ class FakeEmailService:
 
     async def send_invoice_email(self, email: str, subject: str, text: str, html: str) -> None:
         return None
+
+
+@pytest.fixture(autouse=True)
+def _no_real_email_or_sms_delivery(monkeypatch):
+    """Provider transports are fake even when the developer's .env has live keys.
+
+    Individual delivery tests can replace these with stricter success/failure
+    doubles. App validation, recipient selection and receipt persistence still run.
+    """
+    import resend
+    import httpx
+    from telnyx.resources.messages import MessagesResource
+
+    def reject_unmocked_request(request):
+        raise AssertionError(f"HTTP requests must have an explicit test double: {request.url.host}")
+
+    def offline_constructor(original):
+        @wraps(original)
+        def initialize(self, *args, **kwargs):
+            kwargs["trust_env"] = False
+            if kwargs.get("transport") is None:
+                kwargs["transport"] = httpx.MockTransport(reject_unmocked_request)
+            original(self, *args, **kwargs)
+        return initialize
+
+    # Keep explicit ASGI/provider transports, and reject all other HTTPX traffic.
+    # This also avoids loading a developer's unrelated proxy configuration.
+    for client_type in (httpx.Client, httpx.AsyncClient):
+        monkeypatch.setattr(client_type, "__init__", offline_constructor(client_type.__init__))
+    monkeypatch.setattr(resend.Emails, "send", lambda *args, **kwargs: {"id": "test-email"})
+    monkeypatch.setattr(MessagesResource, "send", lambda *args, **kwargs: SimpleNamespace(
+        model_dump=lambda: {"data": {"id": "test-sms"}},
+    ))
 
 
 @pytest.fixture(autouse=True)
