@@ -14,7 +14,7 @@ from app.services.telnyx_web_voice_service import TelnyxWebVoiceService
 from app.utils.responses import success_response
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from app.services.ai_phone_agent import MU_LAW_SILENCE, AIPhoneAgent, is_outbound_call, other_party_number
-from app.services.realtime_receptionist import RealtimeReceptionist, choose_voice_engine
+from app.services.realtime_receptionist import FIRST_AUDIO_TIMEOUT_SECONDS, RealtimeReceptionist, choose_voice_engine
 from app.services.gocustify_ai_service import GoCustifyAIService
 from app.core.exceptions import AppException
 from app.core.config import settings
@@ -310,7 +310,9 @@ async def handle_telnyx_call_webhook(
         ivr_engine.clear_buffer(call_id)
         if call_id in active_sessions and active_sessions[call_id].stream_sid is None:
             # Prewarmed at answer time but the media stream never opened.
-            active_sessions.pop(call_id, None)
+            prewarmed = active_sessions.pop(call_id, None)
+            if isinstance(prewarmed, RealtimeReceptionist):
+                background_tasks.add_task(prewarmed.close)
         if call_id in pending_browser_rings:
             background_tasks.add_task(_handle_browser_ring_hangup, call_id, payload, service)
         else:
@@ -334,6 +336,12 @@ async def handle_telnyx_call_webhook(
             background_tasks.add_task(_handle_browser_ring_answered, call_id, service)
         else:
             background_tasks.add_task(_handle_call_status, service, call_id, event.event_type, payload)
+    elif event.event_type == "streaming.failed":
+        call = await service.db.call_logs.find_one({"twilio_call_sid": call_id})
+        if call and call.get("ai_ready") and call.get("disposition") != "transferred":
+            agent = active_sessions.get(call_id) or AIPhoneAgent(call_id, ai_service, service)
+            if not getattr(agent, "transferring", False):
+                background_tasks.add_task(agent.fail_audio, f"Telnyx stream failed: {payload.failure_reason or 'unknown reason'}")
     elif event.event_type == "call.dtmf.received":
         _handle_keypad_digit(call_id, payload.digit)
     elif event.event_type == "call.recording.saved":
@@ -380,13 +388,21 @@ async def handle_telnyx_sms_webhook(
             title = errors[0].get("title") or errors[0].get("detail")
             err_detail = f"Telnyx {code}: {title}" if code else str(title)
         await service.db.messages.update_one(
-            {"provider_message_id": str(provider_msg_id)},
+            {"provider_message_id": str(provider_msg_id), "status": {"$ne": "delivered"}},
             {"$set": {"status": "failed", "delivery_error": err_detail or "Carrier delivery failed"}},
+        )
+        await service.db.call_logs.update_many(
+            {"summary_sms_provider_id": str(provider_msg_id), "summary_sms_status": {"$ne": "delivered"}},
+            {"$set": {"summary_sms_status": "failed", "summary_sms_error": err_detail or "Carrier delivery failed", "followup_sms_sent": False}},
         )
     elif any(s == "delivered" for s in statuses):
         await service.db.messages.update_one(
             {"provider_message_id": str(provider_msg_id)},
-            {"$set": {"status": "delivered", "delivered_at": utc_now()}},
+            {"$set": {"status": "delivered", "delivered_at": utc_now(), "delivery_error": None}},
+        )
+        await service.db.call_logs.update_many(
+            {"summary_sms_provider_id": str(provider_msg_id)},
+            {"$set": {"summary_sms_status": "delivered", "summary_sms_error": None, "followup_sms_sent": True}},
         )
 
     return JSONResponse(content={}, status_code=200)
@@ -678,8 +694,13 @@ async def _handle_call_status(service: SmartFlowService, call_id: str, event_typ
                     {"_id": call["_id"]},
                     {"$set": {"ai_stream_started": True, "updated_at": utc_now()}},
                 )
+            else:
+                agent = active_sessions.get(call_id) or AIPhoneAgent(call_id, ai_service, service)
+                await agent.fail_audio("Telnyx rejected the AI media stream.")
         except Exception as exc:
             logger.error("Failed to start outbound streaming for call %s: %s", call_id, exc)
+            agent = active_sessions.get(call_id) or AIPhoneAgent(call_id, ai_service, service)
+            await agent.fail_audio("Could not start the outbound AI media stream.")
 
     normalized = call_service.normalize_call_status(event_type, payload.hangup_cause)
     updates: dict = {"status": normalized}
@@ -727,32 +748,20 @@ async def _handle_call_status(service: SmartFlowService, call_id: str, event_typ
 
 
 async def _send_outbound_followup_sms(service: SmartFlowService, call: dict) -> None:
-    """If this outbound AI call's purpose (see OutboundCallPurpose) carries its own
-    follow-up text, send it now that the call has ended - most purposes won't have
-    one configured, which is the common case and a silent no-op. Guards against
-    double-sending if the provider redelivers the hangup webhook."""
-    if call.get("call_type") != "outbound" or not call.get("ai_ready") or call.get("followup_sms_sent"):
+    """Cover calls whose media session never opened; live sessions finalize themselves."""
+    if call.get("call_type") != "outbound" or not call.get("ai_ready"):
         return
-    purpose_id = call.get("purpose")
-    if not purpose_id:
+    call_id = call.get("twilio_call_sid")
+    if call_id in active_sessions:
         return
     try:
-        owner_id = str(call["user_id"])
-        organization_id = await service._resolve_organization_id(owner_id)
-        org = await service.db.organizations.find_one({"organization_id": organization_id}) if organization_id else None
-        purposes = ((org or {}).get("ai_call_settings") or {}).get("outbound_call_purposes") or []
-        purpose = next((item for item in purposes if item.get("id") == purpose_id), None)
-        template = (purpose or {}).get("follow_up_sms")
-        if template:
-            from app.services.smartflow.appointment_notifications import AppointmentNotifier
-
-            await AppointmentNotifier(service.db).notify_outbound_followup(
-                owner_id, phone=other_party_number(call), name=call.get("contact_name"), template=template
-            )
+        latest = await service.db.call_logs.find_one({"_id": call["_id"]}) or call
+        agent = AIPhoneAgent(call_id, ai_service, service)
+        agent.user_id = str(call["user_id"])
+        agent.is_outbound = True
+        await agent._notify_summary(latest.get("ai_summary") or {"status": "no_transcript"}, latest)
     except Exception:
         logger.warning("Call %s: could not send the outbound-purpose follow-up SMS", call.get("twilio_call_sid"), exc_info=True)
-    finally:
-        await service.db.call_logs.update_one({"_id": call["_id"]}, {"$set": {"followup_sms_sent": True}})
 
 
 async def _process_recording(
@@ -780,7 +789,8 @@ async def _process_recording(
         try:
             from app.services.media_storage_service import MediaStorageService
 
-            stored = MediaStorageService().store_file(
+            stored = await asyncio.to_thread(
+                MediaStorageService().store_file,
                 owner_id=str(user_id),
                 folder="call-recordings",
                 file_bytes=resp.content,
@@ -828,7 +838,7 @@ async def _process_recording(
             logger.error("Call %s: Transcription failed — %s", call_id, error)
             return
 
-        summary = ai_service.summarize_call(transcript)
+        summary = await asyncio.to_thread(ai_service.summarize_call, transcript)
 
         await db.call_logs.update_one(
             {"twilio_call_sid": call_id, "user_id": user_id},
@@ -842,6 +852,12 @@ async def _process_recording(
         )
         logger.info("Call %s: Recording transcribed and summarized.", call_id)
         await _post_lead_call_summary(db, call_id, user_id, summary)
+        call_log = await db.call_logs.find_one({"twilio_call_sid": call_id, "user_id": user_id})
+        if call_log and call_log.get("ai_ready"):
+            agent = AIPhoneAgent(call_id, ai_service, SmartFlowService(db))
+            agent.user_id = user_id
+            agent.is_outbound = is_outbound_call(call_log)
+            await agent._notify_summary(summary, call_log)
     except Exception:
         logger.exception("Call %s: Recording processing error", call_id)
 
@@ -945,6 +961,7 @@ async def _run_realtime_stream(websocket: WebSocket, call_id: str, receptionist:
             if not send_failed:
                 send_failed = True
                 logger.warning("Call %s: failed sending audio frame to Telnyx", call_id, exc_info=True)
+            raise
 
     async def keep_stream_alive():
         # Same reason as the classic loop: an outbound stream is joined with
@@ -952,7 +969,8 @@ async def _run_realtime_stream(websocket: WebSocket, call_id: str, receptionist:
         while True:
             await asyncio.sleep(0.02)
             if not receptionist.is_speaking:
-                await send_to_telnyx({"event": "media", "media": {"payload": SILENCE_FRAME_PAYLOAD}})
+                if not await receptionist._send_telnyx({"event": "media", "media": {"payload": SILENCE_FRAME_PAYLOAD}}):
+                    return
 
     try:
         while True:
@@ -976,6 +994,8 @@ async def _run_realtime_stream(websocket: WebSocket, call_id: str, receptionist:
                     await receptionist.on_caller_audio(stream_message.media["payload"])
             elif stream_message.event == "error":
                 logger.error("Call %s: Telnyx stream error: %s", call_id, text_payload)
+                await receptionist.fail_audio("Telnyx reported a media streaming error.")
+                break
             elif stream_message.event == "stop":
                 break
     finally:
@@ -1079,20 +1099,35 @@ async def call_stream(websocket: WebSocket, call_id: str) -> None:
             if not send_failed:
                 send_failed = True
                 logger.warning("Call %s: failed sending audio frame to Telnyx", call_id, exc_info=True)
+            raise
 
     async def _open_call(agent):
         """Greets straight away. The keypad language offer is part of the greeting
         itself now (see AIPhoneAgent._compose_greeting_text) rather than a menu
         played first with a wait for a key — so nobody sits in silence, and it works
         on outbound calls too."""
-        await agent.greet(send_to_telnyx)
+        async def first_audio_deadline():
+            await asyncio.sleep(FIRST_AUDIO_TIMEOUT_SECONDS)
+            if agent.speaking_started_at is None:
+                await agent.fail_audio("No AI audio was produced before the greeting deadline.")
+
+        deadline = asyncio.create_task(first_audio_deadline())
+        try:
+            await agent.greet(send_to_telnyx)
+            if agent.consecutive_failures:
+                await agent.fail_audio("The greeting could not produce audio.")
+        except Exception as exc:
+            await agent.fail_audio(f"The greeting could not start: {type(exc).__name__}")
+        finally:
+            deadline.cancel()
+            await asyncio.gather(deadline, return_exceptions=True)
 
     async def run_turn_and_maybe_hangup(coro):
         """Runs a greet()/process_and_respond() call, then hangs up the call if the
         agent hit repeated OpenAI failures and gave up (see AIPhoneAgent._speak) —
         otherwise a broken pipeline just leaves the caller on dead air forever."""
         await coro
-        if agent.should_hangup:
+        if agent.should_hangup and not agent.audio_failure_reason:
             await call_service.hangup_call(call_id)
 
     async def keep_stream_alive():
@@ -1107,7 +1142,11 @@ async def call_stream(websocket: WebSocket, call_id: str) -> None:
         while True:
             await asyncio.sleep(0.02)
             if not agent.is_speaking:
-                await send_to_telnyx({"event": "media", "media": {"payload": SILENCE_FRAME_PAYLOAD}})
+                try:
+                    await send_to_telnyx({"event": "media", "media": {"payload": SILENCE_FRAME_PAYLOAD}})
+                except Exception:
+                    await agent.fail_audio("The Telnyx media connection could not accept audio.")
+                    return
 
     try:
         from app.utils.audio import mulaw_rms_energy
@@ -1227,12 +1266,11 @@ async def call_stream(websocket: WebSocket, call_id: str) -> None:
 
             elif stream_message.event == "error":
                 # Telnyx reports stream problems (bad codec, malformed frames, rejected
-                # parameters) here. Dropping it silently is what made the "AI is mute"
-                # failure so hard to trace — the stream just ended with no explanation.
-                # Breaking on it was worse: it ended the AI session while the call itself
-                # stayed up, so the caller talked to nobody for the rest of the call. If
-                # the stream really is gone, receive() reports the disconnect anyway.
+                # parameters) here. End the phone call as well as the media loop so
+                # the caller cannot remain connected to a failed AI session.
                 logger.error("Call %s: Telnyx stream error: %s", call_id, text_payload)
+                await agent.fail_audio("Telnyx reported a media streaming error.")
+                break
 
             elif stream_message.event == "stop":
                 break
@@ -1242,6 +1280,7 @@ async def call_stream(websocket: WebSocket, call_id: str) -> None:
             keepalive_task.cancel()
         if greeting_task:
             greeting_task.cancel()
+            await asyncio.gather(greeting_task, return_exceptions=True)
         agent = active_sessions.get(call_id)
         if agent:
             await agent.finalize_session()
