@@ -1181,13 +1181,20 @@ class IntegrationService(SmartFlowBase):
                 reason = (errors[0] or {}).get("detail") or (errors[0] or {}).get("title") if errors else None
                 update = {"status": "failed", "delivery_error": f"The SMS was not delivered{': ' + reason if reason else '.'}"}
             elif "delivered" in statuses:
-                update = {"status": "delivered", "delivered_at": utc_now()}
+                update = {"status": "delivered", "delivered_at": utc_now(), "delivery_error": None}
             else:
                 return {"status": "ignored"}
             message = await self.db.messages.find_one_and_update(
-                {"platform": "sms", "provider_message_id": provider_id}, {"$set": update}, return_document=ReturnDocument.AFTER
+                {"platform": "sms", "provider_message_id": provider_id,
+                 **({"status": {"$ne": "delivered"}} if update["status"] == "failed" else {})},
+                {"$set": update}, return_document=ReturnDocument.AFTER
             )
             if message:
+                await self.db.call_logs.update_many(
+                    {"summary_sms_provider_id": provider_id, **({"summary_sms_status": {"$ne": "delivered"}} if update["status"] == "failed" else {})},
+                    {"$set": {"summary_sms_status": update["status"], "summary_sms_error": update.get("delivery_error"),
+                              "followup_sms_sent": update["status"] == "delivered"}},
+                )
                 conversation = await self.db.conversations.find_one({"_id": ObjectId(message["conversation_id"])}) if ObjectId.is_valid(message.get("conversation_id") or "") else None
                 if conversation:
                     await self.conversation_service._publish_to_conversation_audience(conversation)
