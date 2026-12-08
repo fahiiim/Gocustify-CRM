@@ -11,7 +11,7 @@ from app.utils.helpers import utc_now
 def _make_agent(mock_db, user_id: str) -> AIPhoneAgent:
     flow_service = SmartFlowService(mock_db)
     agent = AIPhoneAgent("call_summary_1", GoCustifyAIService(), flow_service)
-    agent.user_id = user_id
+    agent.user_id = str(user_id)
     agent.is_outbound = False
     agent.business_name = "Test Biz"
     return agent
@@ -36,10 +36,20 @@ def _fake_sms(monkeypatch):
 
     async def fake_send_sms(self, **kwargs):
         sent.append(kwargs)
-        return {"status": "sent"}
+        return {"id": "summary-test-sms", "status": "sent"}
 
     monkeypatch.setattr(CallService, "send_sms", fake_send_sms)
     return sent
+
+
+def _prepare_call(db, user_id, call_log):
+    async def prepare():
+        await db.users.update_one({"_id": user_id}, {"$set": {"organization_id": str(user_id)}})
+        await db.organizations.insert_one({"organization_id": str(user_id), "telnyx_phone_number": "+15550001111"})
+        document = {"user_id": str(user_id), "twilio_call_sid": "call_summary_1", **call_log}
+        document["_id"] = (await db.call_logs.insert_one(document)).inserted_id
+        return document
+    return asyncio.run(prepare())
 
 
 def test_inbound_call_summary_emails_the_owner_and_texts_the_caller(mock_db, monkeypatch):
@@ -56,7 +66,7 @@ def test_inbound_call_summary_emails_the_owner_and_texts_the_caller(mock_db, mon
     user_id = result.inserted_id
 
     agent = _make_agent(mock_db, user_id)
-    call_log = {"direction": "inbound", "from_number": "+15559998888"}
+    call_log = _prepare_call(mock_db, user_id, {"direction": "inbound", "from_number": "+15559998888"})
     summary = {"purpose": "Caller wants to book a cleaning.", "status": "generated"}
 
     asyncio.run(agent._notify_summary(summary, call_log))
@@ -71,7 +81,7 @@ def test_inbound_call_summary_emails_the_owner_and_texts_the_caller(mock_db, mon
     assert "Caller wants to book a cleaning." in sent_sms[0]["message"]
 
 
-def test_outbound_call_summary_emails_the_owner_but_does_not_text_the_business_itself(mock_db, monkeypatch):
+def test_outbound_call_summary_texts_the_customer_from_the_business_number(mock_db, monkeypatch):
     sent_emails = _fake_email(monkeypatch)
     sent_sms = _fake_sms(monkeypatch)
 
@@ -79,13 +89,18 @@ def test_outbound_call_summary_emails_the_owner_but_does_not_text_the_business_i
     result = asyncio.run(mock_db.users.insert_one(user_doc))
     agent = _make_agent(mock_db, result.inserted_id)
     agent.is_outbound = True
-    call_log = {"direction": "outbound", "from_number": "+15550001111"}
+    call_log = _prepare_call(mock_db, result.inserted_id, {
+        "direction": "outbound", "from_number": "+15550001111", "phone_number": "+15559998888",
+    })
     summary = {"purpose": "Reminder call completed.", "status": "generated"}
 
     asyncio.run(agent._notify_summary(summary, call_log))
 
     assert len(sent_emails) == 1
-    assert sent_sms == []
+    assert len(sent_sms) == 1
+    assert sent_sms[0]["to_number"] == "+15559998888"
+    assert sent_sms[0]["from_number"] == "+15550001111"
+    assert "Reminder call completed." in sent_sms[0]["message"]
 
 
 def test_guest_call_sends_no_notifications(mock_db, monkeypatch):
