@@ -239,6 +239,7 @@ class AIPhoneAgent:
         self.barge_in_triggered = False
         self.consecutive_failures = 0
         self.should_hangup = False
+        self.audio_failure_reason: str | None = None
         self.stream_sid = None
         self.greeted = False
         self.user_id = None
@@ -1341,16 +1342,44 @@ class AIPhoneAgent:
                 # Clear any inbound echo or noise buffered while AI was speaking
                 self.audio_buffer.clear()
 
+    async def fail_audio(self, reason: str) -> None:
+        """Record an unusable voice session and stop billing for a silent call."""
+        from app.utils.helpers import utc_now
+        if self.audio_failure_reason:
+            return
+        self.audio_failure_reason = reason[:500]
+        self.should_hangup = True
+        logger.error("Call %s: AI audio failed: %s", self.call_id, self.audio_failure_reason)
+        try:
+            await self.flow_service.db.call_logs.update_one(
+                {"twilio_call_sid": self.call_id},
+                {"$set": {"ai_audio_error": self.audio_failure_reason, "updated_at": utc_now()}},
+            )
+        except Exception:
+            logger.warning("Call %s: could not save the audio failure", self.call_id, exc_info=True)
+        try:
+            from app.services.call_service import CallService
+
+            control = getattr(self, "call_control", None) or CallService()
+            await control.hangup_call(self.call_id)
+        except Exception:
+            logger.exception("Call %s: could not hang up the failed voice session", self.call_id)
+
     async def finalize_session(self):
         """Saves the accumulated transcript and AI summary to the call log."""
-        if not self.user_id or not self.transcript_log:
+        if not self.user_id or self.is_simulation:
             logger.debug("Call %s: Finalizing session (no transcript to save).", self.call_id)
             return
 
         from app.utils.audio import utc_now
         logger.info("Call %s: Saving %d transcript turns...", self.call_id, len(self.transcript_log))
 
-        summary = await asyncio.to_thread(self.ai_service.summarize_call, self.transcript_log)
+        # A generated greeting alone is not a conversation, particularly when
+        # the provider failed before its audio could reach the customer.
+        if any(turn.get("speaker") == "customer" and turn.get("text", "").strip() for turn in self.transcript_log):
+            summary = await asyncio.to_thread(self.ai_service.summarize_call, self.transcript_log)
+        else:
+            summary = {"status": "no_transcript"}
 
         update_fields: dict = {
             "speaker_segments": self.transcript_log,
@@ -1377,23 +1406,29 @@ class AIPhoneAgent:
         logger.info("Call %s: Summary saved — %s", self.call_id, summary.get("status"))
 
         try:
-            await self._notify_summary(summary, existing or {})
+            await self._notify_summary(summary, {**(existing or {}), "ai_summary": summary})
         except Exception:
             logger.warning("Call %s: failed to send call summary notifications", self.call_id, exc_info=True)
 
     async def _notify_summary(self, summary: dict, call_log: dict) -> None:
-        """Sends the just-generated call summary to the business owner (email) and,
-        for an inbound call, a short version to the caller (SMS from the business's
-        own Telnyx number) — the summary itself is always stored on the call log
-        regardless of whether either send succeeds."""
+        """Notify the owner and the customer independently, in either direction."""
         if not self.user_id or self.user_id == "guest":
             return
 
-        purpose = (summary.get("purpose") or "").strip()
+        raw_purpose = summary.get("purpose")
+        purpose = raw_purpose.strip() if isinstance(raw_purpose, str) else ""
+        if not purpose and summary.get("status") in {"no_transcript", "failed", "no_api_key", "generated"}:
+            if not (call_log.get("answered_at") or call_log.get("duration") or call_log.get("ai_audio_error")):
+                return
+            if summary.get("status") == "no_transcript" or call_log.get("ai_audio_error"):
+                purpose = "We couldn't complete our phone conversation. Please contact us if you still need assistance."
+            else:
+                purpose = "Thank you for speaking with us. A written recap wasn't available; please contact us if you need assistance."
         if not purpose:
             return
 
         from bson import ObjectId
+        from html import escape
         from app.services.email_service import EmailService
 
         user = await self.flow_service.db.users.find_one({"_id": self.user_id})
@@ -1407,30 +1442,30 @@ class AIPhoneAgent:
 
         owner_email = user.get("original_email") or user.get("email")
         business_name = self.business_name or user.get("business_name") or "your business"
-        if owner_email:
-            await EmailService().send(
-                email=owner_email,
-                subject=f"Call summary — {business_name}",
-                text=purpose,
-                html=f"<p>{purpose}</p>",
+        from app.services.smartflow.appointment_notifications import AppointmentNotifier
+
+        customer_text = purpose
+        if call_log.get("ai_audio_error"):
+            customer_text = "We couldn't complete our phone conversation. Please contact us if you still need assistance."
+        try:
+            await AppointmentNotifier(self.flow_service.db).notify_call_summary(
+                str(self.user_id), call_log=call_log, phone=other_party_number(call_log), text=customer_text,
             )
+        except Exception:
+            logger.warning("Call %s: summary SMS failed", self.call_id, exc_info=True)
 
-        if not self.is_outbound and call_log.get("direction") == "inbound":
-            caller_number = call_log.get("from_number")
-            business_number = user.get("telnyx_phone_number")
-            if not business_number:
-                org = await self.flow_service.db.organizations.find_one(
-                    {"organization_id": user.get("organization_id")}
+        if owner_email and not call_log.get("summary_email_sent"):
+            try:
+                await EmailService().send(
+                    email=owner_email, subject=f"Call summary — {business_name}",
+                    text=purpose, html=f"<p>{escape(purpose)}</p>",
                 )
-                business_number = org.get("telnyx_phone_number") if org else None
-            if caller_number and business_number:
-                from app.services.call_service import CallService
-
-                await CallService().send_sms(
-                    to_number=caller_number,
-                    message=f"{business_name}: thanks for calling! Summary: {purpose}",
-                    from_number=business_number,
-                )
+                if call_log.get("_id"):
+                    await self.flow_service.db.call_logs.update_one(
+                        {"_id": call_log["_id"]}, {"$set": {"summary_email_sent": True}},
+                    )
+            except Exception:
+                logger.warning("Call %s: summary email failed", self.call_id, exc_info=True)
 
     def _mulaw_to_wav(self, mulaw_data: bytes) -> bytes:
         """
