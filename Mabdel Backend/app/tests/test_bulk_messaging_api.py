@@ -216,7 +216,7 @@ def test_bulk_message_draft_update_schedule_and_cancel_flow(client, mock_db):
     assert cancel_response.json()["data"]["status"] == "cancelled"
 
 
-def test_bulk_sms_send_uses_phone_recipients(client, mock_db):
+def test_bulk_sms_send_uses_phone_recipients(client, mock_db, monkeypatch):
     headers = _auth_headers(client, mock_db, email="bulk-sms@example.com")
     alex_id = _create_contact(client, headers, name="Alex Johnson", email="alex@example.com", phone="+8801711111111")
 
@@ -225,7 +225,7 @@ def test_bulk_sms_send_uses_phone_recipients(client, mock_db):
     async def fake_send_sms(self, *, to_number: str, message: str, from_number: str | None = None) -> dict:
         return {"sid": "SM_TEST", "to": to_number, "body": message}
 
-    CallService.send_sms = fake_send_sms
+    monkeypatch.setattr(CallService, "send_sms", fake_send_sms)
 
     response = client.post(
         "/api/v1/smartflow/bulk-messages",
@@ -324,7 +324,7 @@ def test_failed_sms_delivery_reports_the_providers_real_reason(client, mock_db, 
     )
 
 
-def test_stranded_processing_campaign_is_recovered_without_double_sending(client, mock_db):
+def test_stranded_processing_campaign_is_recovered_without_double_sending(client, mock_db, monkeypatch):
     """Regression for B09: a campaign stuck at status="processing" (e.g. the
     process crashed mid-batch) used to be invisible to both manual resend
     (send_bulk_message short-circuits on "processing") and the scheduler
@@ -344,7 +344,7 @@ def test_stranded_processing_campaign_is_recovered_without_double_sending(client
         sent_to.append(to_number)
         return {"sid": "SM_RECOVERED", "to": to_number, "body": message}
 
-    CallService.send_sms = fake_send_sms
+    monkeypatch.setattr(CallService, "send_sms", fake_send_sms)
 
     create_response = client.post(
         "/api/v1/smartflow/bulk-messages",
@@ -388,7 +388,7 @@ def test_stranded_processing_campaign_is_recovered_without_double_sending(client
     assert len(recovered["deliveries"]) == 2
 
 
-def test_concurrent_recovery_pollers_cannot_both_claim_the_same_stranded_campaign(client, mock_db):
+def test_concurrent_recovery_pollers_cannot_both_claim_the_same_stranded_campaign(client, mock_db, monkeypatch):
     """Regression for R06: the claim's atomic filter only checked _id and
     status, both of which stay "processing" while a dispatch is still in
     flight - a second poller that attempted to claim the same campaign while
@@ -431,7 +431,7 @@ def test_concurrent_recovery_pollers_cannot_both_claim_the_same_stranded_campaig
         await hang_event.wait()
         return {"sid": "SM_RACE", "to": to_number, "body": message}
 
-    CallService.send_sms = hanging_send_sms
+    monkeypatch.setattr(CallService, "send_sms", hanging_send_sms)
     bulk_service = BulkMessageService(mock_db)
 
     # Force the real race window: both pollers' outer find_one (the stale-candidate
@@ -525,7 +525,7 @@ def test_bulk_sms_validation_accepts_manual_phone_recipients(client, mock_db):
     assert payload["recipients"][0]["phone"] == "+15555551234"
 
 
-def test_bulk_scheduled_dispatcher_processes_due_campaign(client, mock_db):
+def test_bulk_scheduled_dispatcher_processes_due_campaign(client, mock_db, monkeypatch):
     headers = _auth_headers(client, mock_db, email="bulk-scheduled@example.com")
 
     from app.services.call_service import CallService
@@ -534,7 +534,7 @@ def test_bulk_scheduled_dispatcher_processes_due_campaign(client, mock_db):
     async def fake_send_sms(self, *, to_number: str, message: str, from_number: str | None = None) -> dict:
         return {"sid": "SM_SCHEDULED", "to": to_number, "body": message}
 
-    CallService.send_sms = fake_send_sms
+    monkeypatch.setattr(CallService, "send_sms", fake_send_sms)
 
     create_response = client.post(
         "/api/v1/smartflow/bulk-messages",

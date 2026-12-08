@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+from unittest.mock import AsyncMock
+
+import pytest
 
 from app.core.config import settings
 from app.services.call_service import CallService
@@ -8,6 +11,16 @@ from app.tests.test_ai_call_scheduling import _owner_with_org
 from app.tests.test_calls_api import _noop_answer, _webhook_envelope
 
 CUSTOMER_PHONE = "+15557778888"
+
+
+@pytest.fixture
+def sms_provider(monkeypatch):
+    # Successful delivery must not depend on a developer's local credentials.
+    monkeypatch.setattr(settings, "TELNYX_API_KEY", None)
+    monkeypatch.setattr(settings, "TELNYX_PHONE_NUMBER", None)
+    provider = AsyncMock(return_value={"data": {"id": "mock-outbound-summary-sms"}})
+    monkeypatch.setattr(CallService, "send_sms", provider)
+    return provider
 
 
 def _outbound_call_log(owner_id: str, *, purpose: str, sid: str = "v2:outbound-followup") -> dict:
@@ -38,7 +51,7 @@ def _texts(mock_db):
     return asyncio.run(mock_db.messages.find({"platform": "sms", "automated": True}).sort("timestamp", 1).to_list(None))
 
 
-def test_a_configured_follow_up_is_included_with_the_call_summary(client, mock_db, monkeypatch):
+def test_a_configured_follow_up_is_included_with_the_call_summary(client, mock_db, monkeypatch, sms_provider):
     headers, owner_id = _owner_with_org(client, mock_db, "followup-sms@example.com")
     asyncio.run(
         mock_db.organizations.insert_one(
@@ -66,10 +79,16 @@ def test_a_configured_follow_up_is_included_with_the_call_summary(client, mock_d
         "Bright Dental: Call summary: Nadia asked about a cleaning.\n"
         "Bright Dental: thanks for your time today!"
     )
-    assert text["status"] == "sent" and text["provider_message_id"]
+    assert text["status"] == "sent"
+    assert text["provider_message_id"] == "mock-outbound-summary-sms"
+    sms_provider.assert_awaited_once_with(
+        to_number=CUSTOMER_PHONE, from_number="+15550009999", message=text["content"],
+    )
+    saved = asyncio.run(mock_db.call_logs.find_one({"twilio_call_sid": "v2:outbound-followup"}))
+    assert saved["summary_sms_provider_id"] == text["provider_message_id"]
 
 
-def test_a_call_summary_is_sent_without_a_configured_follow_up(client, mock_db, monkeypatch):
+def test_a_call_summary_is_sent_without_a_configured_follow_up(client, mock_db, monkeypatch, sms_provider):
     headers, owner_id = _owner_with_org(client, mock_db, "followup-sms-none@example.com")
     asyncio.run(
         mock_db.organizations.insert_one(
@@ -90,9 +109,10 @@ def test_a_call_summary_is_sent_without_a_configured_follow_up(client, mock_db, 
 
     [text] = _texts(mock_db)
     assert text["content"] == "Bright Dental: Call summary: Nadia requested a callback tomorrow."
+    sms_provider.assert_awaited_once()
 
 
-def test_an_inbound_calls_hangup_never_triggers_a_follow_up_sms(client, mock_db, monkeypatch):
+def test_an_inbound_calls_hangup_never_triggers_a_follow_up_sms(client, mock_db, monkeypatch, sms_provider):
     headers, owner_id = _owner_with_org(client, mock_db, "followup-sms-inbound@example.com")
     asyncio.run(
         mock_db.organizations.insert_one(
@@ -123,9 +143,10 @@ def test_an_inbound_calls_hangup_never_triggers_a_follow_up_sms(client, mock_db,
     _hangup(client, monkeypatch, "v2:inbound-call")
 
     assert _texts(mock_db) == []
+    sms_provider.assert_not_awaited()
 
 
-def test_the_hangup_webhook_firing_twice_only_sends_the_text_once(client, mock_db, monkeypatch):
+def test_the_hangup_webhook_firing_twice_only_sends_the_text_once(client, mock_db, monkeypatch, sms_provider):
     headers, owner_id = _owner_with_org(client, mock_db, "followup-sms-dedupe@example.com")
     asyncio.run(
         mock_db.organizations.insert_one(
@@ -147,3 +168,4 @@ def test_the_hangup_webhook_firing_twice_only_sends_the_text_once(client, mock_d
     [text] = _texts(mock_db)
     assert "couldn't complete our phone conversation" in text["content"]
     assert "thanks!" not in text["content"]
+    sms_provider.assert_awaited_once()
