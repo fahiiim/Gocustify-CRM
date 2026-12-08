@@ -7,8 +7,11 @@ import logging
 from collections.abc import Iterable
 from io import BytesIO
 
+from openai import APIError
+
 from app.core.config import settings
 from app.core.exceptions import AppException
+from app.services.openai_errors import openai_error
 from app.workflows.graph import run_assistant_workflow
 from app.workflows.intent_utils import ALLOWED_INTENTS, infer_intent_from_command
 
@@ -94,7 +97,8 @@ class GoCustifyAIService:
 
     voice_presets = [
         {"id": "male_exec", "label": "Male Executive", "gender": "male", "style": "clear and confident", "provider_voice": "ash"},
-        {"id": "male_warm", "label": "Male Warm", "gender": "male", "style": "warm and calm", "provider_voice": "verse"},
+        # verse is supported by Realtime and gpt-4o-mini-tts, but not tts-1.
+        {"id": "male_warm", "label": "Male Warm", "gender": "male", "style": "warm and calm", "provider_voice": "verse", "speech_model": "gpt-4o-mini-tts"},
         {"id": "female_exec", "label": "Female Executive", "gender": "female", "style": "professional and polished", "provider_voice": "sage"},
         {"id": "female_warm", "label": "Female Warm", "gender": "female", "style": "friendly and supportive", "provider_voice": "coral"},
         {"id": "neutral_assistant", "label": "Neutral Assistant", "gender": "neutral", "style": "balanced and steady", "provider_voice": "alloy"},
@@ -361,11 +365,13 @@ class GoCustifyAIService:
         """
         preset = self._resolve_voice_preset(voice_id)
         if not settings.OPENAI_API_KEY:
-            return
+            raise AppException(503, "AI_NOT_CONFIGURED", "OpenAI is not configured on this server.")
         try:
-            client = _get_async_openai_client()
+            # The phone agent owns retries. SDK retries also repeat permanent
+            # quota failures, keeping a connected caller waiting on dead air.
+            client = _get_async_openai_client().with_options(timeout=8.0, max_retries=0)
             async with client.audio.speech.with_streaming_response.create(
-                model="tts-1",
+                model=preset.get("speech_model", "tts-1"),
                 voice=preset["provider_voice"],
                 input=text,
                 response_format="pcm",
@@ -373,9 +379,9 @@ class GoCustifyAIService:
                 async for chunk in response.iter_bytes(chunk_size=4096):
                     if chunk:
                         yield chunk
-        except Exception:
+        except Exception as exc:
             logger.warning("TTS streaming failed for voice=%s", preset["id"], exc_info=True)
-            return
+            raise openai_error(exc) from exc
 
     def _synthesize_speech_sync(self, text: str, voice_id: str | None = None) -> dict | None:
         preset = self._resolve_voice_preset(voice_id)
@@ -387,12 +393,14 @@ class GoCustifyAIService:
                 "audio_base64": None,
                 "preview_text": text,
                 "status": "unavailable_without_openai_key",
+                "error_code": "AI_NOT_CONFIGURED",
+                "error": "OpenAI is not configured on this server.",
             }
 
         try:
-            client = _get_sync_openai_client()
+            client = _get_sync_openai_client().with_options(timeout=8.0, max_retries=0)
             speech = client.audio.speech.create(
-                model="tts-1",
+                model=preset.get("speech_model", "tts-1"),
                 voice=preset["provider_voice"],
                 input=text,
                 response_format="wav",
@@ -406,6 +414,7 @@ class GoCustifyAIService:
                 "status": "generated",
             }
         except Exception as exc:
+            failure = openai_error(exc)
             return {
                 "voice_id": preset["id"],
                 "provider_voice": preset["provider_voice"],
@@ -413,7 +422,9 @@ class GoCustifyAIService:
                 "audio_base64": None,
                 "preview_text": text,
                 "status": "generation_failed",
-                "error": str(exc)[:240],
+                "error": failure.message,
+                "error_code": failure.code,
+                "provider_code": failure.details["provider_code"],
             }
 
     COMPOSE_INSTRUCTIONS = {
@@ -612,7 +623,7 @@ class GoCustifyAIService:
             extra_kwargs = {"reasoning_effort": "low", "verbosity": "low"}
 
         try:
-            client = _get_async_openai_client()
+            client = _get_async_openai_client().with_options(timeout=20.0, max_retries=0)
             response = await client.chat.completions.create(
                 model=settings.OPENAI_MODEL, messages=messages, **extra_kwargs
             )
@@ -622,6 +633,8 @@ class GoCustifyAIService:
                 total_chars = sum(len(m.get("content", "")) for m in messages) + len(text)
                 tokens_used = max(1, total_chars // 4)
             return text or None, tokens_used
+        except APIError as exc:
+            raise openai_error(exc) from exc
         except Exception:
             return None, 0
 
