@@ -38,7 +38,7 @@ def _texts(mock_db):
     return asyncio.run(mock_db.messages.find({"platform": "sms", "automated": True}).sort("timestamp", 1).to_list(None))
 
 
-def test_a_purpose_with_a_follow_up_sms_sends_it_after_the_call_ends(client, mock_db, monkeypatch):
+def test_a_configured_follow_up_is_included_with_the_call_summary(client, mock_db, monkeypatch):
     headers, owner_id = _owner_with_org(client, mock_db, "followup-sms@example.com")
     asyncio.run(
         mock_db.organizations.insert_one(
@@ -54,15 +54,22 @@ def test_a_purpose_with_a_follow_up_sms_sends_it_after_the_call_ends(client, moc
             }
         )
     )
-    asyncio.run(mock_db.call_logs.insert_one(_outbound_call_log(owner_id, purpose="lead_follow_up")))
+    asyncio.run(mock_db.call_logs.insert_one({
+        **_outbound_call_log(owner_id, purpose="lead_follow_up"),
+        "ai_summary": {"purpose": "Nadia asked about a cleaning.", "status": "generated"},
+    }))
 
     _hangup(client, monkeypatch, "v2:outbound-followup")
 
     [text] = _texts(mock_db)
-    assert text["content"] == "Bright Dental: thanks for your time today!"
+    assert text["content"] == (
+        "Bright Dental: Call summary: Nadia asked about a cleaning.\n"
+        "Bright Dental: thanks for your time today!"
+    )
+    assert text["status"] == "sent" and text["provider_message_id"]
 
 
-def test_a_purpose_with_no_follow_up_sms_configured_sends_nothing(client, mock_db, monkeypatch):
+def test_a_call_summary_is_sent_without_a_configured_follow_up(client, mock_db, monkeypatch):
     headers, owner_id = _owner_with_org(client, mock_db, "followup-sms-none@example.com")
     asyncio.run(
         mock_db.organizations.insert_one(
@@ -74,11 +81,15 @@ def test_a_purpose_with_no_follow_up_sms_configured_sends_nothing(client, mock_d
             }
         )
     )
-    asyncio.run(mock_db.call_logs.insert_one(_outbound_call_log(owner_id, purpose="missed_call_callback", sid="v2:outbound-none")))
+    asyncio.run(mock_db.call_logs.insert_one({
+        **_outbound_call_log(owner_id, purpose="missed_call_callback", sid="v2:outbound-none"),
+        "ai_summary": {"purpose": "Nadia requested a callback tomorrow.", "status": "generated"},
+    }))
 
     _hangup(client, monkeypatch, "v2:outbound-none")
 
-    assert _texts(mock_db) == []
+    [text] = _texts(mock_db)
+    assert text["content"] == "Bright Dental: Call summary: Nadia requested a callback tomorrow."
 
 
 def test_an_inbound_calls_hangup_never_triggers_a_follow_up_sms(client, mock_db, monkeypatch):
@@ -133,4 +144,6 @@ def test_the_hangup_webhook_firing_twice_only_sends_the_text_once(client, mock_d
     _hangup(client, monkeypatch, "v2:outbound-dupe")
     _hangup(client, monkeypatch, "v2:outbound-dupe")
 
-    assert len(_texts(mock_db)) == 1
+    [text] = _texts(mock_db)
+    assert "couldn't complete our phone conversation" in text["content"]
+    assert "thanks!" not in text["content"]
