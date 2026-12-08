@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json
+from app.core.exceptions import AppException
 from app.workflows.state import WorkflowState
 from app.workflows.utils import call_llm, read_prompt
 
@@ -29,6 +30,13 @@ async def collect_data(state: WorkflowState) -> WorkflowState:
         else:
             state.summary = f"I have all the information for the {state.intent} workflow."
             
+    except AppException as exc:
+        if exc.code != "AI_NOT_CONFIGURED":
+            raise
+        # Form prefilling can still use its existing deterministic extraction
+        # when AI is not configured; do not mark model extraction as complete.
+        state.summary = exc.message
+        state.action_required = True
     except Exception as e:
         state.summary = f"Error collecting data: {str(e)}"
         state.action_required = False
