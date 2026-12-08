@@ -120,7 +120,7 @@ class ConversationDeliveryMixin:
                     from_number=from_number,
                 )
         except AppException as exc:
-            errors.append(f"SMS could not be sent: {exc.message}")
+            errors.append(f"SMS could not be sent: {self._delivery_error_text(exc)}")
             return False
         provider_id = ((response or {}).get("data") or {}).get("id") or (response or {}).get("id")
         if provider_id and receipt is not None:
