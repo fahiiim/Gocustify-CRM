@@ -76,6 +76,12 @@ async def synthesize_ai_speech(
             details=exc.errors(),
         ) from exc
     audio = await service.synthesize_ai_speech(payload.text, voice_id=payload.voice_id)
+    if not audio or not audio.get("audio_base64"):
+        raise AppException(
+            503, (audio or {}).get("error_code") or "AI_SPEECH_UNAVAILABLE",
+            (audio or {}).get("error") or "Speech generation is unavailable. Check the AI provider configuration.",
+            details={"provider": "openai", "provider_code": (audio or {}).get("provider_code")},
+        )
     return success_response(data={"audio": audio}, message="Speech synthesized successfully.")
 
 
