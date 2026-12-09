@@ -79,16 +79,34 @@ fi
 
 # Ensure uploads directories exist with proper permissions (writable by host and Docker app user)
 mkdir -p "$APP_DIR/Mabdel Backend/uploads" "$APP_DIR/Mabdel Backend/private_uploads"
-sudo chmod -R 777 "$APP_DIR/Mabdel Backend/uploads" "$APP_DIR/Mabdel Backend/private_uploads"
+# Permissions are set after the image UID/GID is known.
 
 # ------------------------------------------------------------------------------
 # 4. Build and restart Docker containers
 # ------------------------------------------------------------------------------
 echo "[*] Building and restarting Docker containers..."
 cd "$APP_DIR/Mabdel Backend"
-docker compose -f docker-compose.prod.yml down --remove-orphans || true
+docker compose -f docker-compose.prod.yml build
+# Refuse an automatic rollout that would cut off an active customer call.
+if docker compose -f docker-compose.prod.yml ps --status running --services | grep -qx api; then
+  ACTIVE_CALLS="$(docker compose -f docker-compose.prod.yml exec -T api python -c '
+import asyncio
+from app.core.database import get_database
+async def run():
+    db = await get_database()
+    print(await db.call_logs.count_documents({"status": {"$in": ["in_progress", "answered", "ringing"]}}))
+asyncio.run(run())')"
+  if ! [[ "$ACTIVE_CALLS" =~ ^[0-9]+$ ]] || [ "$ACTIVE_CALLS" -gt 0 ]; then
+    echo "Active calls or an unavailable call-status check prevent rollout. Retry in a quiet window."
+    exit 1
+  fi
+fi
+APP_UID="$(docker compose -f docker-compose.prod.yml run --rm --no-deps --entrypoint id api -u)"
+APP_GID="$(docker compose -f docker-compose.prod.yml run --rm --no-deps --entrypoint id api -g)"
+[[ "$APP_UID" =~ ^[0-9]+$ && "$APP_GID" =~ ^[0-9]+$ ]] || exit 1
+sudo chown -R "$APP_UID:$APP_GID" "$APP_DIR/Mabdel Backend/uploads" "$APP_DIR/Mabdel Backend/private_uploads"
 docker compose -f docker-compose.prod.yml up -d --build
-sudo chmod -R 777 "$APP_DIR/Mabdel Backend/uploads" "$APP_DIR/Mabdel Backend/private_uploads"
+sudo chmod -R u=rwX,g=rX,o= "$APP_DIR/Mabdel Backend/uploads" "$APP_DIR/Mabdel Backend/private_uploads"
 
 # ------------------------------------------------------------------------------
 # 5. Build and deploy Frontend Website (gocustify.com)
