@@ -1,3 +1,4 @@
+import VoiceNoteRecorder from './VoiceNoteRecorder';
 import { useRef, useState } from 'react';
 import { AlertTriangle, Loader2, Mic, Send, Sparkles, Square, Undo2, X } from 'lucide-react';
 import { smartflowApi } from '../../api/services';
@@ -149,6 +150,8 @@ export default function Composer({
         </div>
       ) : null}
 
+      {['facebook_messenger', 'instagram'].includes(conversation?.platform) && !replyWindowClosed &&
+        <VoiceNoteRecorder key={conversation.id} conversationId={conversation.id} onError={onError} t={t} />}
       <form onSubmit={submit} className="flex items-end gap-2">
         <textarea
           value={value}
