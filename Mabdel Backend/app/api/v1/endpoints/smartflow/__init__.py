@@ -24,6 +24,7 @@ from . import (  # noqa: F401
     receptionist_actions,
     receptionist_workflows,
     social_posts,
+    client_features,
 )
 
 from ._router import router
