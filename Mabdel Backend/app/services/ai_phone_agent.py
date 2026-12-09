@@ -10,6 +10,7 @@ import io
 
 from app.services.gocustify_ai_service import GoCustifyAIService
 from app.core.exceptions import AppException
+from app.core.config import settings
 from app.services.smartflow_service import SmartFlowService
 from app.services import call_phrases
 from app.services.call_phrases import phrase, matches_any
@@ -934,6 +935,29 @@ class AIPhoneAgent:
         """Manages conversation flow. Drives multi-turn meeting scheduling when requested;
         otherwise delegates to _plain_chat_reply to answer business inquiries, capture
         structured requests for team follow-up, or offer meeting slots."""
+        if self.user_id and self.user_id != "guest" and settings.OPENAI_API_KEY and not self.is_simulation:
+            from app.services.realtime_receptionist import RealtimeReceptionist
+            if not hasattr(self, "_classic_tool_session"):
+                call_log = await self.flow_service.db.call_logs.find_one({"twilio_call_sid": self.call_id}) or {}
+                session = RealtimeReceptionist(self.call_id, self.ai_service, self.flow_service, call_log=call_log)
+                session.user_id = self.user_id
+                session.is_outbound = self.is_outbound
+                session.caller_phone = self.caller_phone
+                session.is_classic_transport = True
+                session.transcript_log = self.transcript_log
+                session.captured_requests = self.captured_requests
+                session.call_settings = await self._get_call_settings()
+                self._classic_tool_session = session
+            session = self._classic_tool_session
+            session.language = self.language
+            session.language_locked = self.language_locked
+            answer = await session.text_turn(transcript)
+            self.should_hangup = session.should_hangup
+            self.caller_name = session.caller_name
+            self.language = session.language
+            self.language_locked = session.language_locked
+            return answer
+
         if self.phase == "idle":
             is_scheduling = _looks_like_scheduling_request(transcript, self.language)
             is_affirmative_followup = self.offered_scheduling_in_last_turn and _looks_affirmative(transcript, self.language)
