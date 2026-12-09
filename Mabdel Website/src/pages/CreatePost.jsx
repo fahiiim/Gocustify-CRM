@@ -1,3 +1,5 @@
+import SocialCommentsPanel from '../components/SocialCommentsPanel';
+import SnapchatProfileSettings from '../components/SnapchatProfileSettings';
 import { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
@@ -32,6 +34,7 @@ const PUBLISHABLE_PLATFORM_MAP = {
   linkedin: { publishId: "linkedin", label: "LinkedIn", accent: "#0A66C2" },
   twitter_x: { publishId: "x", label: "X", accent: "#FFFFFF" },
   threads: { publishId: "threads", label: "Threads", accent: "#e6e6e6" },
+  snapchat: { publishId: "snapchat", label: "Snapchat Story", accent: "#FFFC00" },
   draft: { publishId: "draft", label: "Saved Draft", accent: "#a855f7" },
 };
 
@@ -99,6 +102,8 @@ export default function CreatePost() {
   const [activeTab, setActiveTab] = useState("composer"); // 'composer' | 'library'
   const [prompt, setPrompt] = useState("");
   const [content, setContent] = useState("");
+  const [mediaUrl, setMediaUrl] = useState("");
+  const [uploadingMedia, setUploadingMedia] = useState(false);
   const [selectedPlatforms, setSelectedPlatforms] = useState([]);
   const [scheduleDate, setScheduleDate] = useState("");
   const [generating, setGenerating] = useState(false);
@@ -267,6 +272,7 @@ export default function CreatePost() {
       await smartflowApi.createSocialPost({
         content: content.trim(),
         platforms: ["draft"],
+        media_url: mediaUrl || null,
         is_draft: true,
       });
       setFeedback({
@@ -325,7 +331,7 @@ export default function CreatePost() {
       const response = await smartflowApi.createSocialPost({
         content: content.trim(),
         platforms: selectedPlatforms,
-        media_url: null,
+        media_url: mediaUrl || null,
         scheduled_at: scheduled ? new Date(scheduleDate).toISOString() : null,
         is_draft: false,
       });
@@ -397,6 +403,7 @@ export default function CreatePost() {
 
   const handleEditDraft = (item) => {
     setContent(item.content || "");
+    setMediaUrl(item.media_url || "");
     setActiveTab("composer");
     setFeedback({
       type: "success",
@@ -580,6 +587,19 @@ export default function CreatePost() {
               />
 
               <div>
+                <div className="my-3 space-y-2">
+                  <label className="block">{t('post_photo_label')}
+                    <input type="file" accept="image/jpeg" disabled={uploadingMedia} onChange={async (event) => {
+                      const file = event.target.files?.[0]; if (!file) return;
+                      setUploadingMedia(true);
+                      try { const data = new FormData(); data.append('file', file); const r = await smartflowApi.uploadSocialPhoto(data); setMediaUrl(r.data.data.url); }
+                      catch (e) { setFeedback({ type: 'error', message: e.response?.data?.message || t('feature_save_failed') }); }
+                      finally { setUploadingMedia(false); }
+                    }} />
+                  </label>
+                  {uploadingMedia && <span>{t('post_photo_uploading')}</span>}
+                  {mediaUrl && <><img src={mediaUrl} alt={t('post_photo_preview')} className="max-h-48" /><button type="button" onClick={() => setMediaUrl('')}>{t('post_photo_remove')}</button></>}
+                </div>
                 <div className="flex items-center justify-between mb-1.5">
                   <label className={LABEL}>
                     {t("post_lbl_platforms") || "Target Social Platforms"}
@@ -637,7 +657,7 @@ export default function CreatePost() {
                 <button
                   type="button"
                   onClick={handleSaveDraft}
-                  disabled={savingDraft || !content.trim()}
+                  disabled={savingDraft || uploadingMedia || !content.trim()}
                   className="inline-flex items-center justify-center gap-1.5 rounded-none border border-purple-500/40 bg-purple-950/40 hover:bg-purple-900/60 px-4 py-2.5 text-xs font-extrabold text-purple-200 transition-all disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                   title="Save post to your drafts library to copy and manage anytime"
                 >
@@ -932,6 +952,8 @@ export default function CreatePost() {
           )}
         </div>
       )}
+      <SocialCommentsPanel />
+      <SnapchatProfileSettings />
     </div>
   );
 }
