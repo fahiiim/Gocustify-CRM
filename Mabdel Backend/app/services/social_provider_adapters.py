@@ -160,8 +160,11 @@ class MetaMessagingAdapter(SocialProviderAdapter):
             page = pages[0]
             subscribed = await client.post(
                 f"{base}/{page['id']}/subscribed_apps",
-                params={"subscribed_fields": "messages,message_echoes", "access_token": page["access_token"]},
+                params={"subscribed_fields": "messages,message_echoes,feed", "access_token": page["access_token"]},
             )
+
+        if subscribed.status_code >= 400:
+            raise AppException(502, "META_WEBHOOK_SUBSCRIPTION_FAILED", "Facebook rejected webhook subscriptions. Check Page access and approved messaging/comment permissions.")
 
         return {
             "access_token": page["access_token"],
@@ -593,8 +596,11 @@ class InstagramAdapter(MetaMessagingAdapter):
 
             subscribed = await client.post(
                 f"{instagram_graph_base()}/me/subscribed_apps",
-                params={"subscribed_fields": "messages", "access_token": token},
+                params={"subscribed_fields": "messages,comments", "access_token": token},
             )
+
+        if subscribed.status_code >= 400:
+            raise AppException(502, "INSTAGRAM_WEBHOOK_SUBSCRIPTION_FAILED", "Instagram rejected webhook subscriptions. Check professional-account access and approved messaging/comment permissions.")
 
         return {
             "access_token": token,
@@ -626,6 +632,34 @@ class ThreadsAdapter(SocialProviderAdapter):
     supports_webhooks = False
     supports_recent_sync = False
     unsupported_reason = "unsupported_by_provider"
+
+    async def fetch_account_metadata(self, access_token, token_data):
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.get("https://graph.threads.com/v1.0/me",
+                params={"fields": "id,username"}, headers={"Authorization": f"Bearer {access_token}"})
+        profile = response.json()
+        if response.status_code >= 400 or not profile.get("id"):
+            raise AppException(502, "THREADS_PROFILE_FAILED", "Threads did not return an authorized profile. Reconnect with Threads basic access.")
+        return {"external_account_id": str(profile["id"]), "external_account_name": profile.get("username")}
+
+    async def connect_threads(self, access_token):
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.get("https://graph.threads.com/access_token", params={
+                "grant_type": "th_exchange_token", "client_secret": settings.THREADS_APP_SECRET,
+                "access_token": access_token})
+        token = response.json()
+        if response.status_code >= 400 or not token.get("access_token"):
+            raise AppException(502, "THREADS_TOKEN_EXCHANGE_FAILED", "Threads could not establish a long-lived connection. Check the app settings and reconnect.")
+        return {**token, **await self.fetch_account_metadata(token["access_token"], token)}
+
+    async def refresh_token(self, access_token):
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            response = await client.get("https://graph.threads.com/refresh_access_token",
+                params={"grant_type": "th_refresh_token", "access_token": access_token})
+        token = response.json()
+        if response.status_code >= 400 or not token.get("access_token"):
+            raise AppException(409, "THREADS_RECONNECT_REQUIRED", "Threads access expired or was revoked. Reconnect the account in Integrations.")
+        return token
 
 
 ADAPTERS: dict[str, SocialProviderAdapter] = {
