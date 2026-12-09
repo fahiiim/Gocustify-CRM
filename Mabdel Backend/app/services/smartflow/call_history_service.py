@@ -149,6 +149,7 @@ class CallHistoryService(SmartFlowBase):
                 "from_number": from_number,
                 "status": "queued",
                 "purpose": payload.get("purpose") or "follow_up",
+                "campaign_item_id": payload.get("campaign_item_id"),
                 "script_notes": notes_val,
                 "notes": notes_val,
             },
