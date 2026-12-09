@@ -76,6 +76,9 @@ jobs:
     needs: [backend, security-guard, website, dashboard]
     if: (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
+    concurrency:
+      group: gocustify-production
+      cancel-in-progress: false
     steps:
       - name: Deploy on AWS EC2 via SSH
         uses: appleboy/ssh-action@v1.2.0
@@ -87,14 +90,17 @@ jobs:
           timeout: 600s
           command_timeout: 30m
           script: |
-            set -e
+            set -euo pipefail
+            umask 077
             APP_DIR="/home/ubuntu/Mabdel"
             PERSISTENT_ENV_DIR="/home/ubuntu/persistent_env"
             REPO_URL="https://github.com/fahiiim/Gocustify-CRM.git"
-            BRANCH="main"
+            BRANCH="${{ github.ref_name }}"
+            REVISION="${{ github.sha }}"
 
             echo "=== Step 1: Safeguarding Manual .env Files ==="
             mkdir -p "$PERSISTENT_ENV_DIR"
+            chmod 700 "$PERSISTENT_ENV_DIR"
             if [ -f "$APP_DIR/Mabdel Backend/.env" ]; then
               cp "$APP_DIR/Mabdel Backend/.env" "$PERSISTENT_ENV_DIR/backend.env"
             fi
@@ -109,13 +115,15 @@ jobs:
             mkdir -p "$APP_DIR"
             cd "$APP_DIR"
             if [ ! -d ".git" ]; then
-              git clone "$REPO_URL" .
+              git clone --no-checkout "$REPO_URL" .
             fi
             git remote set-url origin "$REPO_URL"
             git fetch origin "$BRANCH"
-            git checkout -B "$BRANCH" "origin/$BRANCH"
-            git reset --hard "origin/$BRANCH"
-            git clean -fd -e "uploads" -e "private_uploads" -e "*.env*"
+            # Read the updated helper from Git without checking out app-owned media.
+            SYNC_HELPER="$(mktemp)"
+            trap 'rm -f "$SYNC_HELPER"' EXIT
+            git show "$REVISION:deploy/sync_checkout.py" > "$SYNC_HELPER"
+            python3 "$SYNC_HELPER" "$APP_DIR" "$REVISION" --branch "$BRANCH"
 
             echo "=== Step 3: Executing Production Deployment ==="
             chmod +x deploy/deploy_ec2.sh

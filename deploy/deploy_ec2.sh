@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-set -e
+set -euo pipefail
+umask 077
 
 # ==============================================================================
 # GoCustify CRM - Production Deployment Script for AWS EC2
 # ==============================================================================
 APP_DIR="/home/ubuntu/Mabdel"
 PERSISTENT_ENV_DIR="/home/ubuntu/persistent_env"
-REPO_URL="https://github.com/fahiiim/Gocustify-CRM.git"
-BRANCH="main"
 
 echo "=========================================================="
 echo " Starting GoCustify CRM Deployment on AWS EC2"
@@ -19,6 +18,7 @@ echo "=========================================================="
 # 1. Back up existing manual .env files to persistent directory
 # ------------------------------------------------------------------------------
 mkdir -p "$PERSISTENT_ENV_DIR"
+chmod 700 "$PERSISTENT_ENV_DIR"
 
 if [ -f "$APP_DIR/Mabdel Backend/.env" ]; then
   echo "[*] Safeguarding active backend .env to $PERSISTENT_ENV_DIR/backend.env..."
@@ -36,25 +36,11 @@ if [ -f "$APP_DIR/madbel-dashboard/.env" ]; then
 fi
 
 # ------------------------------------------------------------------------------
-# 2. Clean out old code and pull latest commit from GitHub
+# 2. Deploy the current checkout. The workflow synchronizes source once, using
+#    sync_checkout.py, which preserves runtime media even if it is tracked.
 # ------------------------------------------------------------------------------
-mkdir -p "$APP_DIR"
 cd "$APP_DIR"
-
-if [ ! -d ".git" ]; then
-  echo "[*] Initializing fresh clone from $REPO_URL..."
-  git clone "$REPO_URL" .
-else
-  echo "[*] Fetching latest changes from $REPO_URL ($BRANCH)..."
-  git remote set-url origin "$REPO_URL"
-  git fetch origin "$BRANCH"
-  git checkout -B "$BRANCH" "origin/$BRANCH"
-  git reset --hard "origin/$BRANCH"
-  # Clean untracked files while preserving uploads and env files
-  git clean -fd -e "uploads" -e "private_uploads" -e "*.env*"
-fi
-
-echo "[*] Code synchronized at commit: $(git log -1 --oneline)"
+echo "[*] Deploying commit: $(git log -1 --oneline)"
 
 # ------------------------------------------------------------------------------
 # 3. Restore manual .env files from persistent vault
@@ -112,6 +98,8 @@ sudo chmod -R u=rwX,g=rX,o= "$APP_DIR/Mabdel Backend/uploads" "$APP_DIR/Mabdel B
 # 5. Build and deploy Frontend Website (gocustify.com)
 # ------------------------------------------------------------------------------
 echo "[*] Building and deploying Frontend Website..."
+# Public static assets must remain readable by Nginx; secret backups above used 077.
+umask 022
 cd "$APP_DIR/Mabdel Website"
 if command -v npm &> /dev/null; then
   npm install --prefer-offline --no-audit
@@ -143,21 +131,29 @@ if [ -f "$APP_DIR/deploy/nginx/gocustify.conf" ]; then
   sudo cp "$APP_DIR/deploy/nginx/gocustify.conf" /etc/nginx/sites-available/gocustify.conf
   sudo ln -sf /etc/nginx/sites-available/gocustify.conf /etc/nginx/sites-enabled/gocustify.conf
 fi
-sudo nginx -t && sudo systemctl reload nginx || true
+sudo nginx -t
+sudo systemctl reload nginx
 
 # ------------------------------------------------------------------------------
 # 8. Verify Backend Health
 # ------------------------------------------------------------------------------
 echo "[*] Verifying backend container health..."
+BACKEND_READY=false
 for i in $(seq 1 15); do
-  if curl -sf http://127.0.0.1:8000/health; then
+  if curl --fail --silent --show-error --connect-timeout 3 --max-time 5 http://127.0.0.1:8000/ready; then
+    BACKEND_READY=true
     echo ""
-    echo "[✓] Backend is healthy and responding on http://127.0.0.1:8000/health!"
+    echo "[✓] Backend is ready and responding on http://127.0.0.1:8000/ready!"
     break
   fi
   echo "Waiting for backend service to report healthy ($i/15)..."
   sleep 4
 done
+if [ "$BACKEND_READY" != true ]; then
+  echo "Backend readiness failed. Deployment is incomplete; inspect API/database status on EC2."
+  docker compose -f "$APP_DIR/Mabdel Backend/docker-compose.prod.yml" ps
+  exit 1
+fi
 
 # ------------------------------------------------------------------------------
 # 9. Clean up dangling images & caches to protect EC2 disk

@@ -48,12 +48,10 @@ Telnyx (phone numbers, Call Control app, messaging profile), OpenAI (API key + R
 ## Deployment
 
 **Backend + Dashboard** (same EC2 host, SSH alias `mabdel`):
-1. `ssh mabdel`
-2. `cd` to the repo checkout on the server
-3. `git pull`
-4. Backend: rebuild/restart via `docker-compose -f docker-compose.prod.yml up -d --build <backend-service-name>`
-5. Dashboard: rebuild (`npm run build`) and deploy the static output to both `admin.gocustify.com` and `owner.gocustify.com` nginx document roots (same build, same files — the split is routing-only).
-6. Verify: health check endpoint + a direct curl of a known-good API route; for the dashboard, load both subdomains in a browser and confirm role-gated nav renders correctly.
+1. Publish the tested deployment changes, then run `.github/workflows/ci.yml` for that commit. The workflow synchronizes source using `deploy/sync_checkout.py` while preserving runtime uploads and local environment files.
+2. Do not use a hard reset or checkout over live uploads: legacy media files are still tracked by Git. Ignore rules alone do not protect tracked data. See `docs/EC2_DEPLOYMENT_RECOVERY_2026-12-09.md` for recovery and untracking instructions.
+3. `deploy/deploy_ec2.sh` deploys the current synchronized checkout. It does not fetch or reset source a second time. It builds/restarts the backend, builds website/dashboard assets and validates Nginx plus API `/ready` before reporting success.
+4. After deployment, verify a known-good API request and login; confirm role-gated dashboard navigation. The mobile app uses the same backend. A passing local regression suite does not establish live EC2 recovery.
 
 **Website**: confirm current target (Vercel vs the same EC2 nginx) before deploying — `vercel.json` exists but may not be the live path.
 
