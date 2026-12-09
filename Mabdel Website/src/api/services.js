@@ -1,6 +1,18 @@
 import client, { API_BASE_URL } from './client';
 
 export const smartflowApi = {
+  getCallCampaigns: () => client.get('/api/v1/smartflow/call-campaigns'),
+  createCallCampaign: (data) => client.post('/api/v1/smartflow/call-campaigns', data),
+  cancelCallCampaign: (id) => client.post(`/api/v1/smartflow/call-campaigns/${id}/cancel`),
+  uploadSocialPhoto: (data) => client.post('/api/v1/smartflow/social-posts/media', data),
+  sendVoiceNote: (id, data) => client.post(`/api/v1/smartflow/conversations/${id}/voice-notes`, data),
+  getBirthdaySettings: () => client.get('/api/v1/smartflow/settings/birthdays'),
+  updateBirthdaySettings: (data) => client.patch('/api/v1/smartflow/settings/birthdays', data),
+  getSocialComments: () => client.get('/api/v1/smartflow/social-comments'),
+  selectSnapchatProfile: (profile_id) => client.post('/api/v1/smartflow/integrations/snapchat/profile', { profile_id }),
+  draftSocialComment: (id) => client.post(`/api/v1/smartflow/social-comments/${id}/draft`),
+  publishSocialComment: (id, content) => client.post(`/api/v1/smartflow/social-comments/${id}/publish`, { content, confirmed: true }),
+
   getHome: () => client.get('/api/v1/smartflow/home'),
   
   // Contacts
