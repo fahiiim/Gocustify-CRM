@@ -31,8 +31,8 @@ from ._router import router
 META_PLATFORMS = {"facebook_messenger", "instagram"}
 
 
-def _verify_meta_signature(raw_body: bytes, signature_header: str | None) -> None:
-    secret = settings.META_CLIENT_SECRET
+def _verify_meta_signature(raw_body: bytes, signature_header: str | None, *, platform: str = "facebook_messenger") -> None:
+    secret = settings.INSTAGRAM_APP_SECRET if platform == "instagram" else settings.META_CLIENT_SECRET
     if not secret:
         # Fail closed: an unset app secret used to mean "skip verification".
         if settings.ENVIRONMENT.lower() != "development":
@@ -277,7 +277,7 @@ async def receive_platform_webhook(
     raw_body = await request.body()
 
     if platform in META_PLATFORMS:
-        _verify_meta_signature(raw_body, x_hub_signature_256)
+        _verify_meta_signature(raw_body, x_hub_signature_256, platform=platform)
 
     # whatsapp has two senders: Meta itself (official API, signed with
     # X-Hub-Signature-256) and our own QR gateway (per-organization secret). A
