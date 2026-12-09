@@ -1,0 +1,51 @@
+# Opt-in topology: four stateless API replicas and one voice session owner.
+# Run from the repository root, after configuring the backend .env.
+services:
+  api:
+    build: ../Mabdel Backend
+    image: gocustify-api:${API_RELEASE_TAG:-local}
+    env_file: ../Mabdel Backend/.env
+    restart: unless-stopped
+    volumes: &media
+      - ../Mabdel Backend/uploads:/app/uploads
+      - ../Mabdel Backend/private_uploads:/app/private_uploads
+    depends_on: [redis, redis-broker]
+  voice:
+    image: gocustify-api:${VOICE_RELEASE_TAG:-local}
+    env_file: ../Mabdel Backend/.env
+    restart: unless-stopped
+    volumes: *media
+    depends_on: [redis, redis-broker]
+  gateway:
+    image: nginx:1.28-alpine
+    restart: unless-stopped
+    ports: ["127.0.0.1:8000:80"]
+    volumes:
+      - ./nginx.scaled.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on: [api, voice]
+  redis:
+    image: redis:7-alpine
+    command: [redis-server, --maxmemory, 128mb, --maxmemory-policy, allkeys-lru]
+    restart: unless-stopped
+  redis-broker:
+    image: redis:7-alpine
+    command: [redis-server, --appendonly, 'yes', --maxmemory-policy, noeviction]
+    volumes: [broker:/data]
+    restart: unless-stopped
+  worker:
+    image: gocustify-api:${API_RELEASE_TAG:-local}
+    env_file: ../Mabdel Backend/.env
+    command: [celery, -A, app.workers.celery_app, worker, --loglevel=info, -Q, 'email,push,invoice,default', --concurrency=2]
+    volumes: *media
+    depends_on: [redis-broker]
+    restart: unless-stopped
+    healthcheck: {disable: true}
+  beat:
+    image: gocustify-api:${API_RELEASE_TAG:-local}
+    env_file: ../Mabdel Backend/.env
+    command: [celery, -A, app.workers.celery_app, beat, --loglevel=info]
+    depends_on: [redis-broker]
+    restart: unless-stopped
+    healthcheck: {disable: true}
+volumes:
+  broker:
