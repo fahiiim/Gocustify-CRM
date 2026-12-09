@@ -132,6 +132,7 @@ class Settings(BaseSettings):
     # Telephony (calls + SMS + number provisioning + browser/WebRTC calling) — Telnyx.
     TELNYX_API_KEY: str | None = None
     TELNYX_PUBLIC_KEY: str | None = None  # Ed25519 webhook verification key, from the Telnyx portal
+    CALL_CAMPAIGN_MAX_CONCURRENCY: int = Field(default=5, ge=1, le=500)
     TELNYX_PHONE_NUMBER: str | None = None
     TELNYX_MESSAGING_PROFILE_ID: str | None = None
     TELNYX_VOICE_APPLICATION_ID: str | None = None  # Call Control Application ("connection") ID
