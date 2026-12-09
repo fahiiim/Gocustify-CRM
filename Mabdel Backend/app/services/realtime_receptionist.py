@@ -2077,8 +2077,10 @@ class RealtimeReceptionist(AIPhoneAgent):
 
     # ── Test AI (text) ────────────────────────────────────────────────────────
     async def simulate_turn(self, text: str) -> str:
-        """One typed turn of the owner's "Test AI" preview: the same briefing and tools
-        as a real call, answered as text, with every action in dry-run."""
+        return await self.text_turn(text)
+
+    async def text_turn(self, text: str) -> str:
+        """Text transport for shared business tools; is_simulation controls dry-run actions."""
         if not self.sim_history:
             self.sim_history.append({"role": "system", "content": await self.build_instructions()})
             greeting = await self._compose_greeting_text()
@@ -2094,14 +2096,14 @@ class RealtimeReceptionist(AIPhoneAgent):
             if not calls:
                 return (message.get("content") or "").strip()
             for call in calls:
-                result = await self.run_tool(call["function"]["name"], call["function"].get("arguments") or "{}")
+                result = await self.run_tool(call["function"]["name"], call["function"].get("arguments") or "{}", invocation_id=call["id"])
                 self.sim_history.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
         return "Sorry, could you say that again?"
 
     async def _chat(self, messages: list[dict], tools: list[dict]) -> dict:
         from app.services.gocustify_ai_service import _get_async_openai_client
 
-        response = await _get_async_openai_client().chat.completions.create(
+        response = await _get_async_openai_client().with_options(timeout=20.0, max_retries=0).chat.completions.create(
             model=settings.OPENAI_MODEL, messages=messages, tools=tools, tool_choice="auto"
         )
         return response.choices[0].message.model_dump(exclude_none=True)
@@ -2214,7 +2216,7 @@ class RealtimeReceptionist(AIPhoneAgent):
                 "media_to_first_audio_ms": self.media_to_first_audio_ms,
                 "disposition": _derive_call_disposition(self.ai_actions),
                 "ai_ready": True,
-                "voice_engine": "realtime",
+                "voice_engine": "classic" if getattr(self, "is_classic_transport", False) else "realtime",
                 "updated_at": utc_now(),
             }},
         )
