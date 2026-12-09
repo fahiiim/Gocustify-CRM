@@ -1,20 +1,21 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
+from app.core.config import settings
 from bson import ObjectId
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from pymongo import ReturnDocument
 
-from app.core.crypto import decrypt_value
+from app.core.crypto import decrypt_value, encrypt_value
 from app.core.exceptions import AppException
 from app.utils.helpers import resolve_team_user_ids, serialize_mongo_document, utc_now
 
-META_GRAPH_VERSION = "v19.0"
+META_GRAPH_VERSION = settings.META_GRAPH_VERSION
 META_GRAPH_BASE = f"https://graph.facebook.com/{META_GRAPH_VERSION}"
-THREADS_API_BASE = "https://graph.threads.net/v1.0"
+THREADS_API_BASE = "https://graph.threads.com/v1.0"
 LINKEDIN_API_BASE = "https://api.linkedin.com/v2"
 
 
@@ -48,10 +49,11 @@ class SocialPostsService:
                     results.append({"platform": platform, "status": "scheduled", "post_id": None, "error": None})
                     continue
 
+                connection_platform = {"facebook": "facebook_messenger", "x": "twitter_x"}.get(platform, platform)
                 integration = await self.db.social_integrations.find_one(
-                    {"user_id": user_id, "platform": platform, "status": "connected"}
+                    {"user_id": user_id, "platform": connection_platform, "status": "connected"}
                 ) or await self.db.social_integrations.find_one(
-                    {"user_id": {"$in": team_ids}, "platform": platform, "status": "connected"}
+                    {"user_id": {"$in": team_ids}, "platform": connection_platform, "status": "connected"}
                 )
                 if not integration:
                     results.append({"platform": platform, "status": "not_connected", "post_id": None, "error": f"No connected {platform} account."})
@@ -73,14 +75,18 @@ class SocialPostsService:
                         post_id = await self._post_to_x(integration, access_token, content, media_url)
                     elif platform == "threads":
                         post_id = await self._post_to_threads(integration, access_token, content, media_url)
+                    elif platform == "snapchat":
+                        from app.services.snapchat_publishing_service import publish_story
+                        post_id = await publish_story(self.db, integration, access_token, media_url, content)
                     else:
                         results.append({"platform": platform, "status": "failed", "post_id": None, "error": "Unsupported platform."})
                         continue
                     results.append({"platform": platform, "status": "published", "post_id": post_id, "error": None})
                 except AppException as exc:
                     results.append({"platform": platform, "status": "failed", "post_id": None, "error": exc.message})
-                except Exception as exc:
-                    results.append({"platform": platform, "status": "failed", "post_id": None, "error": str(exc)})
+                except Exception:
+                    results.append({"platform": platform, "status": "failed", "post_id": None,
+                                    "error": "Publishing could not be confirmed. Check the account's posts before retrying."})
 
         now = utc_now()
         doc = {
@@ -95,8 +101,12 @@ class SocialPostsService:
             "created_at": now,
             "updated_at": now,
         }
-        result = await self.db.social_posts.insert_one(doc)
-        doc["_id"] = result.inserted_id
+        if payload.get("_existing_id"):
+            await self.db.social_posts.update_one({"_id": payload["_existing_id"], "user_id": user_id}, {"$set": doc})
+            doc["_id"] = payload["_existing_id"]
+        else:
+            result = await self.db.social_posts.insert_one(doc)
+            doc["_id"] = result.inserted_id
         return serialize_mongo_document(doc)
 
     async def update_post(self, user_id: str, post_id: str, updates: dict) -> dict:
@@ -164,19 +174,20 @@ class SocialPostsService:
         if not page_id:
             raise AppException(status_code=409, code="FB_PAGE_ID_MISSING", message="Facebook Page ID not found. Reconnect your Facebook account.")
 
-        params: dict[str, Any] = {"message": content, "access_token": access_token}
-        if media_url:
-            params["link"] = media_url
+        params: dict[str, Any] = ({"caption": content, "url": media_url, "published": True}
+                                 if media_url else {"message": content})
+        edge = "photos" if media_url else "feed"
 
         async with httpx.AsyncClient(timeout=30.0) as client:
-            response = await client.post(f"{META_GRAPH_BASE}/{page_id}/feed", json=params)
+            response = await client.post(f"{META_GRAPH_BASE}/{page_id}/{edge}", json=params,
+                                         headers={"Authorization": f"Bearer {access_token}"})
 
         data = response.json()
-        if response.status_code >= 400 or "error" in data:
+        if response.status_code >= 400 or "error" in data or not (data.get("post_id") or data.get("id")):
             error_msg = (data.get("error") or {}).get("message", "Facebook post failed.")
             raise AppException(status_code=502, code="FB_POST_FAILED", message=error_msg)
 
-        return data.get("id", "")
+        return str(data.get("post_id") or data["id"])
 
     async def _post_to_instagram(self, integration: dict, access_token: str, content: str, media_url: str | None) -> str:
         meta = integration.get("provider_metadata") or {}
@@ -184,16 +195,18 @@ class SocialPostsService:
         if not ig_user_id:
             raise AppException(status_code=409, code="IG_USER_ID_MISSING", message="Instagram Business Account ID not found. Reconnect your Instagram account.")
 
+        from app.services.smartflow.conversation.delivery import ConversationDeliveryMixin
+        access_token = await ConversationDeliveryMixin._fresh_instagram_token(self, integration, access_token)
+
+        if not media_url:
+            raise AppException(422, "INSTAGRAM_MEDIA_REQUIRED", "Add an image before publishing to Instagram.")
+
         async with httpx.AsyncClient(timeout=30.0) as client:
             # Step 1 – create media container
             container_params: dict[str, Any] = {"caption": content, "access_token": access_token}
-            if media_url:
-                container_params["image_url"] = media_url
-            else:
-                # Instagram requires media; fall back to a text-only note when no image
-                container_params["media_type"] = "REELS" if not media_url else "IMAGE"
+            container_params["image_url"] = media_url
 
-            container_resp = await client.post(f"{META_GRAPH_BASE}/{ig_user_id}/media", json=container_params)
+            container_resp = await client.post(f"https://graph.instagram.com/{settings.META_GRAPH_VERSION}/{ig_user_id}/media", json=container_params)
             container_data = container_resp.json()
             if container_resp.status_code >= 400 or "error" in container_data:
                 error_msg = (container_data.get("error") or {}).get("message", "Instagram media container creation failed.")
@@ -205,7 +218,7 @@ class SocialPostsService:
 
             # Step 2 – publish
             publish_resp = await client.post(
-                f"{META_GRAPH_BASE}/{ig_user_id}/media_publish",
+                f"https://graph.instagram.com/{settings.META_GRAPH_VERSION}/{ig_user_id}/media_publish",
                 json={"creation_id": creation_id, "access_token": access_token},
             )
             publish_data = publish_resp.json()
@@ -271,6 +284,19 @@ class SocialPostsService:
         threads_user_id = meta.get("threads_user_id") or integration.get("external_account_id")
         if not threads_user_id:
             raise AppException(status_code=409, code="THREADS_USER_ID_MISSING", message="Threads User ID not found. Reconnect your Threads account.")
+
+        expires = integration.get("access_token_expires_at")
+        if expires:
+            expires = expires.replace(tzinfo=timezone.utc) if expires.tzinfo is None else expires
+            if expires <= utc_now():
+                raise AppException(409, "THREADS_RECONNECT_REQUIRED", "Threads access expired. Reconnect the account in Integrations.")
+            if expires < utc_now() + timedelta(days=7):
+                from app.services.social_provider_adapters import get_social_provider_adapter
+                refreshed = await get_social_provider_adapter("threads").refresh_token(access_token)
+                access_token = refreshed["access_token"]
+                await self.db.social_integrations.update_one({"_id": integration["_id"]}, {"$set": {
+                    "access_token_encrypted": encrypt_value(access_token),
+                    "access_token_expires_at": utc_now() + timedelta(seconds=int(refreshed.get("expires_in") or 5184000))}})
 
         async with httpx.AsyncClient(timeout=30.0) as client:
             # Step 1 — create media container
