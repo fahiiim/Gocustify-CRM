@@ -28,6 +28,9 @@ services:
     build: .
     container_name: mabdel-celery-worker
     command: ["celery", "-A", "app.workers.celery_app", "worker", "--loglevel=info", "-Q", "email,push,invoice,default", "--concurrency=2"]
+    volumes:
+      - ./uploads:/app/uploads
+      - ./private_uploads:/app/private_uploads
     env_file:
       - .env
     restart: unless-stopped
