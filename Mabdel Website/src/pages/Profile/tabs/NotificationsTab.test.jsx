@@ -6,6 +6,8 @@ import NotificationsTab from './NotificationsTab';
 
 vi.mock('../../../api/services', () => ({
   smartflowApi: {
+    getBirthdaySettings: vi.fn().mockResolvedValue({ data: { data: { enabled: true, email_enabled: true, sms_enabled: true, message: "Happy birthday {name}" } } }),
+    updateBirthdaySettings: vi.fn().mockResolvedValue({ data: { data: {} } }),
     getNotificationSettings: vi.fn().mockResolvedValue({ data: { data: {} } }),
     updateNotificationSettings: vi.fn().mockResolvedValue({ data: { data: {} } }),
   },
