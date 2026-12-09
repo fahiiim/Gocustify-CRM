@@ -14,8 +14,10 @@ celery_app = Celery(
         "app.workers.tasks.invoice_tasks",
         "app.workers.tasks.reminder_tasks",
         "app.workers.tasks.social_sync_tasks",
+        "app.workers.tasks.social_publish_tasks",
         "app.workers.tasks.caldav_sync_tasks",
         "app.workers.tasks.birthday_tasks",
+        "app.workers.tasks.call_campaign_tasks",
         "app.workers.tasks.trial_tasks",
     ],
 )
@@ -48,12 +50,16 @@ celery_app.conf.update(
         "invoice.generate": {"queue": "invoice"},
         "reminder.send": {"queue": "default"},
         "appointments.send_reminders": {"queue": "default"},
+        "social.publish_scheduled": {"queue": "default"},
         "social.sync_polling_platforms": {"queue": "default"},
         "caldav.sync_connections": {"queue": "default"},
+        "calls.dispatch_campaigns": {"queue": "default"},
         "birthday.send_messages": {"queue": "default"},
         "subscription.enforce_trial_expiry": {"queue": "default"},
     },
     beat_schedule={
+        "publish-scheduled-social-posts": {"task": "social.publish_scheduled", "schedule": 60.0},
+        "dispatch-call-campaigns": {"task": "calls.dispatch_campaigns", "schedule": 15.0},
         "snapchat-auto-sync-every-5-minutes": {
             "task": "social.sync_polling_platforms",
             "schedule": 300.0,  # 5 minutes
