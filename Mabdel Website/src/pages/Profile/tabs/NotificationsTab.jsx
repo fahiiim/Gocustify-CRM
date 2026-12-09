@@ -1,3 +1,4 @@
+import BirthdaySettingsPanel from '../../../components/BirthdaySettingsPanel';
 import { useEffect, useState } from 'react';
 import { AlertTriangle, Bell, Calendar, CheckCircle2, Loader2, Mail, Phone, Save, Volume2, Vibrate } from 'lucide-react';
 
@@ -73,6 +74,7 @@ function NotificationsTab() {
 
   return (
     <div className="space-y-4">
+      <BirthdaySettingsPanel />
       {error ? (
         <div className="flex gap-2 rounded-xl border border-rose-500/30 bg-rose-950/30 p-3 text-sm text-rose-300">
           <AlertTriangle size={14} />
