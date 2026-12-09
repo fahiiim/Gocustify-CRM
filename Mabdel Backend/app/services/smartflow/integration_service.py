@@ -715,6 +715,13 @@ class IntegrationService(SmartFlowBase):
                 "calendar_provider": "microsoft_calendar",
                 "timezone": "UTC",
             }
+        elif platform == "threads":
+            account = await get_social_provider_adapter(platform).connect_threads(access_token)
+            access_token = account["access_token"]
+            token_data["expires_in"] = account.get("expires_in") or 5184000
+            account_metadata = {"external_account_id": account["external_account_id"],
+                                "external_account_name": account.get("external_account_name")}
+            provider_metadata = {"threads_user_id": account["external_account_id"]}
         elif platform == "instagram":
             account = await get_social_provider_adapter(platform).connect_instagram(access_token, token_data)
             access_token = account["access_token"]
@@ -896,6 +903,20 @@ class IntegrationService(SmartFlowBase):
                     )
                 contact.update(fixes)
 
+        raw = payload.get("raw_payload") or {}
+        if platform in {"facebook_messenger", "instagram"} and raw.get("field") in {"feed", "comments", "mentions"}:
+            value = raw.get("value") or {}
+            await self.db.social_comments.update_one(
+                {"user_id": user_id, "platform": platform, "external_comment_id": payload["event_id"]},
+                {"$setOnInsert": {"user_id": user_id, "platform": platform,
+                    "external_comment_id": payload["event_id"], "account_id": payload.get("external_account_id"),
+                    "content": payload["content"], "author": offered_name or placeholder_name,
+                    "post_id": value.get("post_id") or (value.get("media") or {}).get("id"),
+                    "status": "pending", "created_at": utc_now()}}, upsert=True)
+            # Public comments have their own explicit review/publish workflow.
+            # Do not turn a comment into an unsolicited DM or an automatic public reply.
+            payload["provider_metadata"] = {"social_type": "comment"}
+
         message_time = self._parse_payload_time(payload.get("timestamp"))
         conversation = await self.db.conversations.find_one(
             {"user_id": user_id, "contact_id": str(contact["_id"]), "platform": platform}
@@ -931,6 +952,7 @@ class IntegrationService(SmartFlowBase):
                 "is_history_import": is_history_import,
                 "reply_to_message_id": None,
                 "forward_from_message_id": None,
+                "provider_metadata": payload.get("provider_metadata"),
                 "provider_event_id": payload["event_id"],
                 "provider_message_id": payload["event_id"],
                 "external_account_id": payload.get("external_account_id"),
@@ -1035,6 +1057,8 @@ class IntegrationService(SmartFlowBase):
         invented. Auto-reply is opt-in (social_auto_reply_enabled on the
         organization) so a business is never surprised by GoCustify messaging their
         customers without having turned it on."""
+        if (message.get("provider_metadata") or {}).get("social_type") == "comment":
+            return
         content = message.get("content") or ""
         if not content.strip():
             return
@@ -1169,6 +1193,10 @@ class IntegrationService(SmartFlowBase):
                 },
                 is_history_import=False,
             )
+            command = text.upper()
+            if command in {"STOP", "UNSUBSCRIBE", "CANCEL", "END", "QUIT", "START", "UNSTOP"}:
+                opted_out = command not in {"START", "UNSTOP"}
+                await self.db.contacts.update_many({"user_id": owner_id, "phone": sender}, {"$set": {"sms_opt_out": opted_out}})
             return {"status": "processed" if message else "ignored"}
 
         if event_type in ("message.sent", "message.finalized"):
