@@ -1,3 +1,4 @@
+import SpokenInboxControls from '../components/inbox/SpokenInboxControls';
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import { AlertTriangle, Archive, ArchiveRestore, ArrowLeft, Info, Loader2, MessageSquare, Trash2, X } from 'lucide-react';
@@ -62,6 +63,7 @@ export default function UnifiedConversations() {
   const [threadLoading, setThreadLoading] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [draft, setDraft] = useState('');
+  const [spokenIncoming, setSpokenIncoming] = useState(null);
   const [sending, setSending] = useState(false);
   const [retryingId, setRetryingId] = useState(null);
   const [replyTo, setReplyTo] = useState(null);
@@ -191,6 +193,9 @@ export default function UnifiedConversations() {
     }
     if (payload?.event !== 'inbox.updated' || !payload?.data?.conversation) return;
     const incoming = payload.data.conversation;
+    if (Number(incoming.unread_count) > 0 && incoming.last_message_preview) {
+      setSpokenIncoming({ conversationId: incoming.id, id: `${incoming.id}:${incoming.last_message_at}`, name: incoming.contact_name || incoming.title || t('conv_anonymous'), text: incoming.last_message_preview });
+    }
     // The open thread was just read on screen; don't let a stale count flash back.
     upsertConversation(incoming.id === selectedId ? { ...incoming, unread_count: 0 } : incoming);
     refreshCountsSoon();
@@ -416,6 +421,7 @@ export default function UnifiedConversations() {
   const headerSubtitle = [channelMeta(selectedConversation?.platform).label, contact?.phone || contact?.email].filter(Boolean).join(' · ');
 
   return (
+    <section className="space-y-2"><SpokenInboxControls incoming={spokenIncoming} />
     <div className="@container flex h-[calc(100vh-10rem)] min-h-[520px] overflow-hidden rounded-3xl border border-[#243041]/60 bg-[#0c101b] shadow-xl">
       <ConversationList
         className={`${selectedId ? 'hidden @3xl:flex' : 'flex'} w-full @3xl:w-80 @5xl:w-96 @3xl:shrink-0`}
@@ -641,6 +647,6 @@ export default function UnifiedConversations() {
           </div>
         </ModalShell>
       ) : null}
-    </div>
+    </div></section>
   );
 }
