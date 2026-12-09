@@ -1,9 +1,14 @@
 """Exercise source synchronization against isolated, real Git repositories."""
 import importlib.util
+import asyncio
 import os
 from pathlib import Path
 import subprocess
 import shutil
+from types import SimpleNamespace
+from datetime import timedelta
+
+import httpx
 
 import pytest
 import yaml
@@ -12,6 +17,9 @@ ROOT = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location("ec2_sync", ROOT / "deploy/sync_checkout.py")
 sync = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sync)
+guard_spec = importlib.util.spec_from_file_location("ec2_call_guard", ROOT / "deploy/check_active_calls.py")
+call_guard = importlib.util.module_from_spec(guard_spec)
+guard_spec.loader.exec_module(call_guard)
 
 
 def git(repo, *args):
@@ -163,6 +171,60 @@ def test_docker_build_excludes_private_runtime_data_and_readiness_failure_is_fat
     assert "exit 1" in failure
     assert "127.0.0.1:8000/ready" in script
     assert script.index("umask 022") < script.index("npm install")
+    assert 'exec -T api python - < "$APP_DIR/deploy/check_active_calls.py"' in script
+    assert "ACTIVE_CALLS=" not in script
+
+
+def test_live_call_guard_ignores_stale_history_without_mutating_it(mock_db):
+    from app.utils.helpers import utc_now
+    asyncio.run(mock_db.call_logs.insert_one({'status': 'ringing', 'created_at': utc_now() - timedelta(days=7)}))
+    asyncio.run(mock_db.settings.insert_one({'type': 'telnyx_web_voice_runtime_v1', 'connection_id': 'browser-456'}))
+    seen = []
+    def provider(request):
+        seen.append(request)
+        assert request.method == 'GET' and request.url.host == 'api.telnyx.com'
+        assert request.headers['authorization'] == 'Bearer offline-key'
+        return httpx.Response(200, json={'data': []})
+    config = SimpleNamespace(TELNYX_API_KEY='offline-key', TELNYX_VOICE_APPLICATION_ID='voice-123')
+    result = asyncio.run(call_guard.check_active_calls(mock_db, config, transport=httpx.MockTransport(provider)))
+    assert call_guard.report(result) == 0 and result['ignored_stored_records'] == 1
+    assert {r.url.path for r in seen} == {'/v2/connections/voice-123/active_calls', '/v2/connections/browser-456/active_calls'}
+    assert asyncio.run(mock_db.call_logs.find_one({}))['status'] == 'ringing'
+
+
+def test_live_call_guard_blocks_a_provider_call_even_without_a_database_record(mock_db):
+    config = SimpleNamespace(TELNYX_API_KEY='offline-key', TELNYX_VOICE_APPLICATION_ID='voice-123')
+    provider = httpx.MockTransport(lambda request: httpx.Response(200, json={'data': [{'call_control_id': 'active-call'}]}))
+    result = asyncio.run(call_guard.check_active_calls(mock_db, config, transport=provider))
+    assert result['active_count'] == 1 and call_guard.report(result) == 3
+
+
+@pytest.mark.parametrize('status,body', [(401, {'error': 'private-provider-detail'}), (503, {}), (200, {}), (200, [])])
+def test_live_call_guard_blocks_unverified_provider_state_without_exposing_details(mock_db, status, body):
+    config = SimpleNamespace(TELNYX_API_KEY='offline-key', TELNYX_VOICE_APPLICATION_ID='voice-123')
+    provider = httpx.MockTransport(lambda request: httpx.Response(status, json=body))
+    with pytest.raises(call_guard.CallCheckUnavailable) as error:
+        asyncio.run(call_guard.check_active_calls(mock_db, config, transport=provider))
+    assert 'private-provider-detail' not in str(error.value)
+
+
+def test_live_call_guard_timeout_is_not_treated_as_zero_calls(mock_db):
+    config = SimpleNamespace(TELNYX_API_KEY='offline-key', TELNYX_VOICE_APPLICATION_ID='voice-123')
+    def provider(request):
+        raise httpx.ReadTimeout('private detail', request=request)
+    with pytest.raises(call_guard.CallCheckUnavailable, match='timed out'):
+        asyncio.run(call_guard.check_active_calls(mock_db, config, transport=httpx.MockTransport(provider)))
+
+
+def test_unconfigured_call_guard_allows_empty_installation_but_blocks_unknown_unfinished_calls(mock_db):
+    from app.utils.helpers import utc_now
+    config = SimpleNamespace(TELNYX_API_KEY=None, TELNYX_VOICE_APPLICATION_ID=None)
+    asyncio.run(mock_db.call_logs.insert_one({'status': 'in_progress', 'ended_at': utc_now()}))
+    result = asyncio.run(call_guard.check_active_calls(mock_db, config))
+    assert call_guard.report(result) == 0
+    asyncio.run(mock_db.call_logs.insert_one({'status': 'ringing'}))
+    with pytest.raises(call_guard.CallCheckUnavailable, match='unfinished call record'):
+        asyncio.run(call_guard.check_active_calls(mock_db, config))
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Bash syntax validation runs on the Linux CI runner")
