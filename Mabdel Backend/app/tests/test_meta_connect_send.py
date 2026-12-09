@@ -71,7 +71,7 @@ def test_messenger_connect_stores_a_page_token_and_subscribes_the_page(client, m
     exchange = next(c for c in calls if c[0] == "GET" and "oauth/access_token" in c[1])
     assert exchange[2]["grant_type"] == "fb_exchange_token" and exchange[2]["fb_exchange_token"] == "USER_SHORT"
     subscribe = next(c for c in calls if c[0] == "POST" and c[1].endswith("/PAGE1/subscribed_apps"))
-    assert subscribe[2]["subscribed_fields"] == "messages,message_echoes"
+    assert set(subscribe[2]["subscribed_fields"].split(",")) == {"messages", "message_echoes", "feed"}
     assert subscribe[2]["access_token"] == "PAGE_TOKEN_1"
     assert f"/{settings.META_GRAPH_VERSION}/" in subscribe[1]
 
