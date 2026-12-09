@@ -75,17 +75,10 @@ cd "$APP_DIR/Mabdel Backend"
 docker compose -f docker-compose.prod.yml build
 # Refuse an automatic rollout that would cut off an active customer call.
 if docker compose -f docker-compose.prod.yml ps --status running --services | grep -qx api; then
-  ACTIVE_CALLS="$(docker compose -f docker-compose.prod.yml exec -T api python -c '
-import asyncio
-from app.core.database import get_database
-async def run():
-    db = await get_database()
-    print(await db.call_logs.count_documents({"status": {"$in": ["in_progress", "answered", "ringing"]}}))
-asyncio.run(run())')"
-  if ! [[ "$ACTIVE_CALLS" =~ ^[0-9]+$ ]] || [ "$ACTIVE_CALLS" -gt 0 ]; then
-    echo "Active calls or an unavailable call-status check prevent rollout. Retry in a quiet window."
-    exit 1
-  fi
+  echo "[*] Checking current Telnyx calls before rollout..."
+  # Stream the new checker into the running container; its image may be older.
+  # Exit 3 means live calls, exit 2 means verification failed. Neither is bypassed.
+  docker compose -f docker-compose.prod.yml exec -T api python - < "$APP_DIR/deploy/check_active_calls.py"
 fi
 APP_UID="$(docker compose -f docker-compose.prod.yml run --rm --no-deps --entrypoint id api -u)"
 APP_GID="$(docker compose -f docker-compose.prod.yml run --rm --no-deps --entrypoint id api -g)"
