@@ -84,7 +84,7 @@ def test_instagram_connect_exchanges_for_a_long_lived_token_and_subscribes(clien
     exchange = next(c for c in calls if c[1] == "https://graph.instagram.com/access_token")
     assert exchange[2]["grant_type"] == "ig_exchange_token" and exchange[2]["access_token"] == "IG_SHORT"
     subscribe = next(c for c in calls if c[1].endswith("/me/subscribed_apps"))
-    assert subscribe[2]["subscribed_fields"] == "messages" and subscribe[2]["access_token"] == "IG_LONG"
+    assert set(subscribe[2]["subscribed_fields"].split(",")) == {"messages", "comments"} and subscribe[2]["access_token"] == "IG_LONG"
 
 
 def test_instagram_dm_arrives_by_professional_account_id(client, mock_db, monkeypatch):
