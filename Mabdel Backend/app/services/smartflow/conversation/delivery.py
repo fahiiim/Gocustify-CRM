@@ -62,9 +62,9 @@ class ConversationDeliveryMixin:
 
         try:
             if platform == "facebook_messenger":
-                return await self._deliver_meta_messenger(integration, access_token, contact_external_id, content, errors)
+                return await self._deliver_meta_messenger(integration, access_token, contact_external_id, content, errors, attachments=attachments)
             elif platform == "instagram":
-                return await self._deliver_instagram(integration, access_token, contact_external_id, content, errors)
+                return await self._deliver_instagram(integration, access_token, contact_external_id, content, errors, attachments=attachments)
             elif platform == "whatsapp":
                 return await self._deliver_whatsapp(integration, access_token, contact_external_id, content, errors, receipt)
             elif platform == "telegram":
@@ -88,6 +88,11 @@ class ConversationDeliveryMixin:
         from app.services.call_service import CallService
         from app.services.telnyx_provisioning_service import TelnyxProvisioningService
 
+        if contact_id and ObjectId.is_valid(contact_id):
+            policy = await self.db.contacts.find_one({"_id": ObjectId(contact_id)}, {"sms_opt_out": 1})
+            if policy and policy.get("sms_opt_out"):
+                errors.append("This recipient opted out of SMS. They must opt back in before texting resumes.")
+                return False
         to_number = await self._get_contact_external_id(user_id, "sms", contact_id)
         if not to_number and contact_id and ObjectId.is_valid(contact_id):
             contact = await self.db.contacts.find_one({"_id": ObjectId(contact_id)}, {"phone": 1})
@@ -217,18 +222,23 @@ class ConversationDeliveryMixin:
         return f"Meta rejected the message: {message[:200] or resp.status_code}"
 
     async def _deliver_meta_messenger(
-        self, integration: dict, access_token: str | None, recipient_id: str, content: str, errors: list[str]
+        self, integration: dict, access_token: str | None, recipient_id: str, content: str, errors: list[str], attachments: list[dict] | None = None
     ) -> bool:
         page_id = integration.get("external_account_id")
         if not access_token or not page_id:
             errors.append("Messenger is not fully connected - reconnect it in Integrations.")
             return False
+        message_body = {"text": content}
+        if attachments:
+            from app.services.voice_note_service import VoiceNoteService
+            url = await VoiceNoteService(self.db).provider_url(integration["user_id"], attachments[0]["url"])
+            message_body = {"attachment": {"type": "audio", "payload": {"url": url}}}
         # Send API: POST /<PAGE_ID>/messages with a *Page* access token and an explicit
         # messaging_type (RESPONSE = a reply inside the 24-hour window).
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(
                 f"https://graph.facebook.com/{settings.META_GRAPH_VERSION}/{page_id}/messages",
-                json={"recipient": {"id": recipient_id}, "messaging_type": "RESPONSE", "message": {"text": content}},
+                json={"recipient": {"id": recipient_id}, "messaging_type": "RESPONSE", "message": message_body},
                 params={"access_token": access_token},
             )
         if resp.status_code >= 400:
@@ -266,19 +276,24 @@ class ConversationDeliveryMixin:
             return access_token
 
     async def _deliver_instagram(
-        self, integration: dict, access_token: str | None, recipient_id: str, content: str, errors: list[str]
+        self, integration: dict, access_token: str | None, recipient_id: str, content: str, errors: list[str], attachments: list[dict] | None = None
     ) -> bool:
         account_id = integration.get("external_account_id")
         if not access_token or not account_id:
             errors.append("Instagram is not fully connected - reconnect it in Integrations.")
             return False
         access_token = await self._fresh_instagram_token(integration, access_token)
+        message_body = {"text": content}
+        if attachments:
+            from app.services.voice_note_service import VoiceNoteService
+            url = await VoiceNoteService(self.db).provider_url(integration["user_id"], attachments[0]["url"])
+            message_body = {"attachment": {"type": "audio", "payload": {"url": url}}}
         # Instagram Login: POST graph.instagram.com/<VERSION>/<IG_ID>/messages with the
         # Instagram user token and the recipient's Instagram-scoped id.
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.post(
                 f"https://graph.instagram.com/{settings.META_GRAPH_VERSION}/{account_id}/messages",
-                json={"recipient": {"id": recipient_id}, "message": {"text": content}},
+                json={"recipient": {"id": recipient_id}, "message": message_body},
                 params={"access_token": access_token},
             )
         if resp.status_code >= 400:
