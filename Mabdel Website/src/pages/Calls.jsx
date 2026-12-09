@@ -1,3 +1,4 @@
+import CallCampaignPanel from '../components/CallCampaignPanel';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
@@ -1025,6 +1026,7 @@ export default function Calls() {
           />
         )}
       </AnimatePresence>
+      <CallCampaignPanel />
     </div>
   );
 }
