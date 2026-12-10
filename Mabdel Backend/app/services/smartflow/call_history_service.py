@@ -136,6 +136,10 @@ class CallHistoryService(SmartFlowBase):
         # an explicit override was passed (e.g. a BYO/custom scenario).
         from_number = payload.get("from_number") or await self._resolve_org_caller_id(user_id)
 
+        if payload.get("ai_ready", True):
+            from app.services.voice_readiness import assert_ai_voice_available
+            await assert_ai_voice_available(self.db, user_id)
+
         notes_val = (payload.get("script_notes") or payload.get("notes") or "").strip()[:1000] or None
         initial_log = await self.create_call_log(
             user_id,
