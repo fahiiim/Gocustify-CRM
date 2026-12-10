@@ -525,7 +525,8 @@ class RealtimeReceptionist(AIPhoneAgent):
                 if kind == "session.updated":
                     return
                 if kind == "error":
-                    raise RuntimeError(f"OpenAI rejected the session: {(event.get('error') or {}).get('message')}")
+                    from app.services.openai_errors import openai_error
+                    raise openai_error(error=event.get("error") or {})
 
     async def session_config(self, call_settings: dict) -> dict:
         preset = self.ai_service._resolve_voice_preset(call_settings.get("voice_id"))
