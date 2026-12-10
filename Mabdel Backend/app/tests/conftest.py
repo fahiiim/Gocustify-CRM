@@ -38,7 +38,9 @@ def _no_real_email_or_sms_delivery(monkeypatch):
     """
     import resend
     import httpx
+    from unittest.mock import AsyncMock
     from telnyx.resources.messages import MessagesResource
+    from app.services import voice_readiness
 
     def reject_unmocked_request(request):
         raise AssertionError(f"HTTP requests must have an explicit test double: {request.url.host}")
@@ -57,6 +59,9 @@ def _no_real_email_or_sms_delivery(monkeypatch):
     for client_type in (httpx.Client, httpx.AsyncClient):
         monkeypatch.setattr(client_type, "__init__", offline_constructor(client_type.__init__))
     monkeypatch.setattr(resend.Emails, "send", lambda *args, **kwargs: {"id": "test-email"})
+    # Most business-flow tests assume an available provider. Readiness regressions
+    # exercise the real probe with explicit fake sockets/transports instead.
+    monkeypatch.setattr(voice_readiness, "assert_ai_voice_available", AsyncMock())
     monkeypatch.setattr(MessagesResource, "send", lambda *args, **kwargs: SimpleNamespace(
         model_dump=lambda: {"data": {"id": "test-sms"}},
     ))
