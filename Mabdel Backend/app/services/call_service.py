@@ -315,15 +315,23 @@ class CallService:
 
         try:
             await asyncio.to_thread(_do_start_streaming)
-            if record_calls:
-                await self.start_recording(call_control_id)
-            await self.start_noise_suppression(call_control_id)
-            return True
         except Exception as exc:
             # Deliberately broad: a bad/unsupported parameter raises TypeError, not
             # TelnyxError, and must not escape as a 500 or kill the webhook handler.
             logger.warning("Telnyx start_streaming failed for %s: %s", call_control_id, exc, exc_info=True)
             return False
+        # These are optional features. The media stream is already running;
+        # an ancillary failure must not be reported as a failed stream/hangup.
+        if record_calls:
+            try:
+                await self.start_recording(call_control_id)
+            except Exception:
+                logger.warning("Call %s: optional recording could not start", call_control_id, exc_info=True)
+        try:
+            await self.start_noise_suppression(call_control_id)
+        except Exception:
+            logger.warning("Call %s: optional noise suppression could not start", call_control_id, exc_info=True)
+        return True
 
     # ── inbound webhook + signature ─────────────────────────────────────
 
