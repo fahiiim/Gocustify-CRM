@@ -21,6 +21,9 @@ class CallMixin:
         safe["call_type_label"] = self._call_type_label(safe.get("call_type"), safe.get("ai_ready"))
         safe["status_label"] = self._call_status_label(safe.get("status"), safe.get("call_type"))
         safe["status_tone"] = self._call_status_tone(safe.get("status"), safe.get("call_type"))
+        if safe.get("ai_audio_error"):
+            safe["status_label"] = "AI audio failed"
+            safe["status_tone"] = "danger"
         timestamp_val = safe.get("timestamp") or safe.get("created_at")
         safe["display_time_label"] = self._call_time_label(timestamp_val)
         safe["date_bucket"] = self._date_bucket(timestamp_val)
