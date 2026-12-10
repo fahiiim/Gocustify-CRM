@@ -2,13 +2,20 @@
 from app.core.exceptions import AppException
 
 
-def openai_error(exc: Exception) -> AppException:
+def openai_error(exc: Exception | None = None, *, error: dict | None = None) -> AppException:
     body = getattr(exc, "body", None)
-    error = body.get("error", body) if isinstance(body, dict) else {}
+    if error is None:
+        error = body.get("error", body) if isinstance(body, dict) else {}
     error = error if isinstance(error, dict) else {}
     code = getattr(exc, "code", None) or error.get("code")
     error_type = getattr(exc, "type", None) or error.get("type")
-    status = getattr(exc, "status_code", None)
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    # Realtime billing failures arrive as WebSocket close reasons, not HTTP bodies.
+    reason = getattr(getattr(exc, "rcvd", None), "reason", "") or ""
+    if "credit_balance_exhausted" in reason:
+        code = "credit_balance_exhausted"
+    elif "insufficient_quota" in reason:
+        code = "insufficient_quota"
     if code == "credit_balance_exhausted":
         app_code = "AI_CREDITS_EXHAUSTED"
         message = "OpenAI API credits are exhausted. The account owner must add API credits to restore AI voice and chat."
@@ -18,7 +25,7 @@ def openai_error(exc: Exception) -> AppException:
     }:
         app_code = "AI_QUOTA_EXCEEDED"
         message = "The OpenAI API quota or spending limit has been reached. Check the configured account's API billing and limits."
-    elif status in {401, 403}:
+    elif status in {401, 403} or code in {"invalid_api_key", "model_not_found", "access_denied"}:
         app_code = "AI_ACCESS_DENIED"
         message = "OpenAI rejected the configured API key or model access. Check the server's OpenAI configuration."
     elif status == 429:
