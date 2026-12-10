@@ -559,6 +559,7 @@ export default {
     calls_time: 'Time:',
     calls_ai_summary: 'AI Summary',
     calls_no_ai_summary: 'No AI summary available for this call yet.',
+    calls_ai_audio_failed: 'AI audio failed',
     calls_key_points: 'Key Points',
     calls_action_items: 'Action Items',
     calls_callback: 'Callback',
