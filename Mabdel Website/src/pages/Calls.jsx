@@ -259,6 +259,12 @@ function CallAnalysisPanel({ call, onClose, onDirectCall, onRequestCallback, onD
         </div>
       </div>
 
+      {call.ai_audio_error && (
+        <div role="alert" className="m-5 mb-0 rounded-xl border border-rose-500/30 bg-rose-950/20 p-4 text-sm text-rose-300">
+          <p className="font-bold">{t('calls_ai_audio_failed')}</p>
+          <p className="mt-1">{call.ai_audio_error}</p>
+        </div>
+      )}
       <div className="min-h-48 p-5">
         {loading ? (
           <div className="flex h-32 items-center justify-center gap-2 text-[#A4B0B7]">
