@@ -64,6 +64,7 @@ class CallLogResponse(BaseModel):
     duration: int
     duration_label: str = "--"
     ai_ready: bool
+    ai_audio_error: str | None = None
     callback_requested: bool
     timestamp: datetime
     display_time_label: str | None = None
