@@ -641,6 +641,7 @@ async def _handle_outgoing_call_initiated(call_id: str, payload, service: SmartF
 
 
 async def _handle_call_status(service: SmartFlowService, call_id: str, event_type: str, payload) -> None:
+    event_time = utc_now()
     call = await service.db.call_logs.find_one({"twilio_call_sid": call_id})
     if not call:
         # Same race as _handle_outgoing_call_initiated: the log may not carry the
@@ -654,6 +655,13 @@ async def _handle_call_status(service: SmartFlowService, call_id: str, event_typ
             {"_id": call["_id"]}, {"$set": {"twilio_call_sid": call_id, "updated_at": utc_now()}}
         )
         call["twilio_call_sid"] = call_id
+    if event_type in {"call.answered", "call.bridged"} and not call.get("answered_at"):
+        # Capture answer time before provider/AI startup; otherwise setup latency
+        # disappears from the displayed call duration. Keep the first event's time.
+        await service.db.call_logs.update_one(
+            {"_id": call["_id"], "answered_at": None},
+            {"$set": {"answered_at": event_time}},
+        )
     # Before any bookkeeping: every Atlas round-trip below is dead air for the person
     # who just picked up, and in production they added up to ~2s of the 4-5s gap before
     # the AI said anything. Some carriers surface the stable connected state as
@@ -664,6 +672,16 @@ async def _handle_call_status(service: SmartFlowService, call_id: str, event_typ
         and call.get("ai_ready")
         and not call.get("ai_stream_started")
     ):
+        # Connected events can overlap (or be retried) before the first provider
+        # request returns. Claim startup atomically across all backend workers.
+        claimed = await service.db.call_logs.update_one(
+            {"_id": call["_id"], "ai_stream_started": {"$ne": True},
+             "ai_stream_starting": {"$ne": True}, "ai_audio_error": {"$in": [None, ""]},
+             "status": {"$nin": ["completed", "failed", "busy", "no-answer", "canceled", "missed"]}},
+            {"$set": {"ai_stream_starting": True, "updated_at": utc_now()}},
+        )
+        if not claimed.modified_count:
+            return
         logger.info("Outbound call %s answered: starting streaming to AI", call_id)
         outbound_record_calls = True
         try:
@@ -690,10 +708,14 @@ async def _handle_call_status(service: SmartFlowService, call_id: str, event_typ
                 kwargs["record_calls"] = outbound_record_calls
             started = await call_service.start_streaming(call_id, **kwargs)
             if started:
-                await service.db.call_logs.update_one(
-                    {"_id": call["_id"]},
-                    {"$set": {"ai_stream_started": True, "updated_at": utc_now()}},
-                )
+                try:
+                    await service.db.call_logs.update_one(
+                        {"_id": call["_id"]},
+                        {"$set": {"ai_stream_started": True, "ai_stream_starting": False, "updated_at": utc_now()}},
+                    )
+                except Exception:
+                    # The stream is live; a bookkeeping outage must not kill it.
+                    logger.warning("Call %s: could not persist stream startup", call_id, exc_info=True)
             else:
                 agent = active_sessions.get(call_id) or AIPhoneAgent(call_id, ai_service, service)
                 await agent.fail_audio("Telnyx rejected the AI media stream.")
@@ -711,10 +733,8 @@ async def _handle_call_status(service: SmartFlowService, call_id: str, event_typ
     # call, AI-answered or otherwise. We track our own "answered" timestamp on
     # call.answered/call.bridged and turn it into a real elapsed duration once the
     # call.hangup event lands, rather than relying on a field the provider doesn't send.
-    now = utc_now()
-    if event_type in {"call.answered", "call.bridged"} and not call.get("answered_at"):
-        await service.db.call_logs.update_one({"_id": call["_id"]}, {"$set": {"answered_at": now}})
-    elif event_type == "call.hangup":
+    now = event_time
+    if event_type == "call.hangup":
         from datetime import timezone as _timezone
 
         answered_at = call.get("answered_at")
