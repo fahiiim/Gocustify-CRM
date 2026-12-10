@@ -315,10 +315,8 @@ class AIPhoneAgent:
             # A persona is a nicety; never fail a live call over it.
             logger.warning("Call %s: could not load AI call settings", self.call_id, exc_info=True)
             self.call_settings = AICallSettingsService.merge_settings(None)
-        if not self.language_locked and self.call_settings.get("language"):
-            configured_lang = self.call_settings.get("language")
-            if configured_lang in call_phrases.SUPPORTED_LANGUAGES:
-                self.language = configured_lang
+        # Unknown callers start in English. A saved profile locale is not evidence
+        # of this caller's language; detection or an explicit keypad choice selects it.
         return self.call_settings
 
     async def prewarm_greeting(self) -> None:
@@ -867,7 +865,8 @@ class AIPhoneAgent:
                 return
 
             self.empty_transcript_streak = 0
-            if not self.language_locked and not (await self._get_call_settings()).get("language_menu_enabled"):
+            from app.services.call_language_policy import substantive_speech
+            if not self.language_locked and substantive_speech(transcript):
                 self.language = call_phrases.resolve_call_language(detected_language)
                 self.language_locked = True
                 # INFO, not debug: "the AI didn't switch language" is otherwise invisible
@@ -880,9 +879,9 @@ class AIPhoneAgent:
 
             logger.debug("Call %s: Transcript (%s): '%s'", self.call_id, self.language, transcript)
 
+            self.transcript_log.append({"speaker": "customer", "text": transcript})
             response_text = await self._advance_conversation(transcript)
 
-            self.transcript_log.append({"speaker": "customer", "text": transcript})
             self.transcript_log.append({"speaker": "ai", "text": response_text})
 
             from app.utils.audio import utc_now
@@ -1175,10 +1174,8 @@ class AIPhoneAgent:
             if self.business_name
             else f"You are a business's phone assistant. {name_clause}"
         )
-        language_instruction = (
-            "" if self.language == call_phrases.DEFAULT_LANGUAGE
-            else f"Reply only in this language (ISO code \"{self.language}\") — the caller is speaking it, not English. "
-        )
+        from app.services.call_language_policy import language_instruction as call_language_instruction
+        language_instruction = call_language_instruction(self.language)
         info = await self._get_business_info()
         facts = [f"- {label}: {value}" for label, value in (
             ("Business Name", self.business_name),

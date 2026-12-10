@@ -423,7 +423,7 @@ def test_settings_language_unsupported_returns_422(client, mock_db):
     assert response.status_code == 422, response.text
 
 
-def test_receptionist_greeting_uses_configured_arabic_language(mock_db):
+def test_unknown_caller_greeting_starts_in_english_despite_profile_language(mock_db):
     async def _run():
         await mock_db.organizations.insert_one(
             {
@@ -441,6 +441,5 @@ def test_receptionist_greeting_uses_configured_arabic_language(mock_db):
         return greeting, agent.language
 
     greeting_text, agent_lang = asyncio.run(_run())
-    assert agent_lang == "ar"
-    # Must contain Arabic intro or disclosure
-    assert "شكرًا لاتصالك" in greeting_text or "يتم تسجيل هذه المكالمة" in greeting_text
+    assert agent_lang == "en"
+    assert "Thanks for calling" in greeting_text

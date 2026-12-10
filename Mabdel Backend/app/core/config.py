@@ -135,6 +135,18 @@ class Settings(BaseSettings):
     CALL_CAMPAIGN_MAX_CONCURRENCY: int = Field(default=5, ge=1, le=500)
     TELNYX_PHONE_NUMBER: str | None = None
     TELNYX_MESSAGING_PROFILE_ID: str | None = None
+    TELNYX_ALPHANUMERIC_SENDER_ID: str | None = None
+
+    @field_validator("TELNYX_ALPHANUMERIC_SENDER_ID")
+    @classmethod
+    def validate_sms_alpha_sender(cls, value):
+        import re
+        value = (value or "").strip()
+        if not value:
+            return None
+        if not re.fullmatch(r"[A-Za-z0-9 ]{1,11}", value) or not re.search(r"[A-Za-z]", value):
+            raise ValueError("Use the approved sender ID: 1-11 ASCII letters/numbers/spaces, with at least one letter.")
+        return value
     TELNYX_VOICE_APPLICATION_ID: str | None = None  # Call Control Application ("connection") ID
     TELNYX_WEBHOOK_URL: str | None = None
     TELNYX_VALIDATE_SIGNATURE: bool = True

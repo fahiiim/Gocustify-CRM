@@ -142,10 +142,12 @@ def test_early_keypad_choice_is_buffered_until_persona_is_loaded(mock_db):
 def test_business_and_male_arabic_persona_are_grounded(mock_db, industry):
     uid = owner(mock_db, assistant_name="Adam", voice_id="male_warm", business_type=industry, language="ar")
     agent = _receptionist(mock_db, uid, FakeOpenAI())
+    agent.language = "ar"  # The caller selected Arabic, independently of the profile locale.
+    agent.language_locked = True
     instructions = asyncio.run(agent.build_instructions())
     assert "Client Test Business" in instructions and industry in instructions
     assert "Adam" in instructions and "أنا المساعد الافتراضي" in instructions
-    assert "never invent or translate a name" in instructions
+    assert "never invent or translate it" in instructions
 
 
 def test_formatted_phone_and_manual_contact_booking_can_be_found_and_rescheduled(mock_db, monkeypatch):

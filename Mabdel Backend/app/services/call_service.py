@@ -98,12 +98,17 @@ class CallService:
         }
 
     async def send_sms(self, *, to_number: str, message: str, from_number: str | None = None, media_urls: list[str] | None = None) -> dict:
-        self._validate_telnyx_sms_config()
+        sender = from_number or settings.TELNYX_PHONE_NUMBER or ""
+        if to_number.strip().startswith("+880") and not media_urls and settings.TELNYX_ALPHANUMERIC_SENDER_ID:
+            sender = settings.TELNYX_ALPHANUMERIC_SENDER_ID
+            if not settings.TELNYX_MESSAGING_PROFILE_ID:
+                raise AppException(503, "TELNYX_SMS_PROFILE_REQUIRED", "Configure the Telnyx messaging profile associated with the approved sender ID.")
+        self._validate_telnyx_sms_config(from_number=sender)
         client = self._client()
         try:
             kwargs = {
                 "to": to_number,
-                "from_": from_number or settings.TELNYX_PHONE_NUMBER or "",
+                "from_": sender,
                 "text": message,
                 "messaging_profile_id": settings.TELNYX_MESSAGING_PROFILE_ID or telnyx.NOT_GIVEN,
             }
@@ -111,11 +116,25 @@ class CallService:
                 kwargs["media_urls"] = media_urls
             response = await asyncio.to_thread(client.messages.send, **kwargs)
         except telnyx.TelnyxError as exc:
+            body = getattr(exc, "body", None)
+            if isinstance(body, str):
+                try:
+                    body = json.loads(body)
+                except ValueError:
+                    body = None
+            errors = (body.get("errors") or []) if isinstance(body, dict) else []
+            provider_code = str(errors[0].get("code", "")) if errors and isinstance(errors[0], dict) else ""
+            actions = {
+                "40306": "A registered alphanumeric sender ID must be attached to your Telnyx messaging profile before sending to this destination. For Bangladesh (+880), Telnyx sender registration is required; configure the approved sender, then retry.",
+                "40307": "The SMS sender does not match your Telnyx messaging profile. Use the exact approved sender ID, then retry.",
+                "40309": "Enable this destination country in your Telnyx messaging profile, then retry.",
+                "40100": "Enable messaging on your business's Telnyx number before retrying this SMS.",
+            }
             raise AppException(
-                status_code=502,
-                code="TELNYX_SMS_SEND_FAILED",
-                message="Telnyx could not send the SMS.",
-                details={"error": str(exc)},
+                status_code=503 if provider_code in actions else 502,
+                code="TELNYX_SMS_SENDER_NOT_CONFIGURED" if provider_code in {"40306", "40307"} else "TELNYX_SMS_SEND_FAILED",
+                message=actions.get(provider_code, "Telnyx could not send the SMS. Check the sender, messaging profile and delivery status before retrying."),
+                details={"provider": "telnyx", "provider_code": provider_code, "provider_status": getattr(exc, "status_code", None)},
             ) from exc
         return response.model_dump() if hasattr(response, "model_dump") else dict(response)
 
@@ -425,7 +444,7 @@ class CallService:
             )
 
     @staticmethod
-    def _validate_telnyx_sms_config() -> None:
+    def _validate_telnyx_sms_config(from_number: str | None = None) -> None:
         """Separate from _validate_telnyx_outbound_config: SMS needs an API key and a
         from-number, never a voice Call Control application id — requiring it was
         blocking SMS sends on any config where voice wasn't set up, for a setting SMS
@@ -433,7 +452,7 @@ class CallService:
         missing = []
         if not settings.TELNYX_API_KEY:
             missing.append("TELNYX_API_KEY")
-        if not settings.TELNYX_PHONE_NUMBER:
+        if not (from_number or settings.TELNYX_PHONE_NUMBER):
             missing.append("TELNYX_PHONE_NUMBER")
         if missing:
             raise AppException(

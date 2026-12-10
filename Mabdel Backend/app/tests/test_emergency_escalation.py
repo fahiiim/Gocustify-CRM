@@ -103,6 +103,7 @@ def test_with_no_transfer_number_the_team_is_still_notified(client, mock_db, mon
         await socket.emit({"type": "conversation.item.input_audio_transcription.completed", "transcript": "he's unconscious, please help"})
         await asyncio.sleep(0.1)
         assert control.transfers == []  # nothing to transfer to
+        assert any('The urgent transfer is unavailable.' in e['response']['instructions'] for e in socket.of_type('response.create'))
         await agent.close()
 
     asyncio.run(mock_db.call_logs.insert_one({"twilio_call_sid": "call-rt", "user_id": owner_id}))
@@ -199,13 +200,17 @@ def test_direct_to_911_mode_speaks_the_911_instruction_instead_of_transferring(c
         await _until(lambda: len(socket.of_type("response.create")) >= 1)
         await asyncio.sleep(0.1)
         assert control.transfers == []  # 911 mode never transfers
+        assert agent._queued_response is None  # no ordinary reply after the forced announcement
         await agent.close()
 
     asyncio.run(mock_db.call_logs.insert_one({"twilio_call_sid": "call-rt", "user_id": owner_id}))
     asyncio.run(run())
 
-    forced = [event for event in socket.of_type("response.create") if "911" in (event.get("response") or {}).get("instructions", "")]
+    # Every response now retains the session's general emergency policy. Match
+    # the actual forced announcement, rather than a mention in that policy.
+    forced = [event for event in socket.of_type("response.create") if "Stop whatever you were saying. This may be a medical emergency." in (event.get("response") or {}).get("instructions", "")]
     assert forced, "expected a response.create with 911 instructions"
+    assert "call 911" in forced[-1]["response"]["instructions"]
 
 
 def test_take_message_mode_is_the_default_and_still_transfers(client, mock_db, monkeypatch):
@@ -260,7 +265,7 @@ def test_dental_urgent_and_legal_emergencies_do_not_announce_911_even_in_911_mod
 
     # Knocked-out tooth is urgent dental care requiring immediate office triage/transfer, not a 911 announcement
     assert control.transfers == [("call-rt", "+15559990000")]
-    forced_911 = [event for event in socket.of_type("response.create") if "911" in (event.get("response") or {}).get("instructions", "")]
+    forced_911 = [event for event in socket.of_type("response.create") if "Stop whatever you were saying. This may be a medical emergency." in (event.get("response") or {}).get("instructions", "")]
     assert len(forced_911) == 0
 
 

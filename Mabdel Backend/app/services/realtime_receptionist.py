@@ -26,6 +26,7 @@ from typing import Any, Awaitable, Callable
 from app.core.config import settings
 from app.core.exceptions import AppException
 from app.services import call_phrases
+from app.services.call_language_policy import classify_caller_language, language_instruction, substantive_speech
 from app.services.ai_phone_agent import (
     AIPhoneAgent,
     _clean_spoken_email,
@@ -380,7 +381,7 @@ def audio_session_config(voice: str) -> dict:
     return {
         "input": {
             "format": pcmu,
-            "turn_detection": {"type": "semantic_vad", "eagerness": "auto", "create_response": True, "interrupt_response": True},
+            "turn_detection": {"type": "semantic_vad", "eagerness": "auto", "create_response": False, "interrupt_response": True},
             "transcription": {"model": settings.OPENAI_REALTIME_TRANSCRIBE_MODEL},
             # Phone handsets: trims line noise and echo that would otherwise trip the
             # "caller is speaking" detector and cut the AI off.
@@ -446,6 +447,10 @@ class RealtimeReceptionist(AIPhoneAgent):
         self.transferring = False
         self.closed = False
         self.sim_history: list[dict] = []
+        self._language_lock = asyncio.Lock()
+        self._language_decision = (None, {})
+        self._seen_transcriptions: set[str] = set()
+        self._session_instructions = ""
         # Only one response may be in flight: a second response.create is rejected, so
         # requests made while one is active wait for it to finish.
         self.response_active = False
@@ -524,10 +529,11 @@ class RealtimeReceptionist(AIPhoneAgent):
 
     async def session_config(self, call_settings: dict) -> dict:
         preset = self.ai_service._resolve_voice_preset(call_settings.get("voice_id"))
+        self._session_instructions = await self.build_instructions()
         return {
             "type": "realtime",
             "model": settings.OPENAI_REALTIME_MODEL,
-            "instructions": await self.build_instructions(),
+            "instructions": self._session_instructions,
             "output_modalities": ["audio"],
             "audio": audio_session_config(preset["provider_voice"]),
             "tools": TOOLS,
@@ -744,14 +750,12 @@ class RealtimeReceptionist(AIPhoneAgent):
             direction = self._outbound_direction_block(call_settings, self.call_log.get("purpose"), self.call_log.get("script_notes"))
         else:
             direction = "\nThis is an incoming call.\n"
-        language_line = (
-            f'Call language is "{self.language}". Stay in this language until a configured keypad choice or an explicit caller request to set_call_language. '
-            "Never change language because of a name, accent, brief foreign phrase, or the language parameter of another tool.\n"
-            f"Your configured voice is {voice['gender']}. Use matching self-reference in Arabic: "
-            + ("أنا المساعد الافتراضي" if voice['gender'] == 'male' else "أنا المساعدة الافتراضية" if voice['gender'] == 'female' else "أنا نظام الاستقبال الافتراضي")
-            + ". Use only the configured assistant name, exactly as written; never invent or translate a name. "
-            "If no assistant name is configured, identify yourself only as this business's virtual receptionist.\n"
-        )
+        language_line = language_instruction(self.language) + "\n"
+        if self.language == "ar":
+            reference = "أنا المساعد الافتراضي" if voice['gender'] == 'male' else "أنا المساعدة الافتراضية" if voice['gender'] == 'female' else "أنا نظام الاستقبال الافتراضي"
+            language_line += f"Use matching Arabic self-reference: {reference}.\n"
+        language_line += "Use only the configured assistant name, exactly as written; never invent or translate it. If no name is configured, identify yourself as this business's virtual receptionist.\n"
+
 
         dealership_block = ""
         if call_settings.get("business_type") == "Car Dealership":
@@ -950,6 +954,16 @@ class RealtimeReceptionist(AIPhoneAgent):
     async def _send_openai(self, event: dict) -> bool:
         if self.openai is None or self.closed or self.audio_failure_reason:
             return False
+        if event.get("type") == "session.update" and "instructions" in (event.get("session") or {}):
+            self._session_instructions = event["session"]["instructions"]
+        if event.get("type") == "response.create":
+            event = {**event, "response": dict(event.get("response") or {})}
+            instructions = event["response"].get("instructions") or ""
+            # Response instructions replace the session prompt. Keep the business
+            # facts and tool safeguards as well as the selected call language.
+            if not self._session_instructions:
+                self._session_instructions = await self.build_instructions()
+            event["response"]["instructions"] = self._session_instructions + "\n" + language_instruction(self.language) + "\n" + instructions
         try:
             await self.openai.send(json.dumps(event))
             return True
@@ -1063,13 +1077,30 @@ class RealtimeReceptionist(AIPhoneAgent):
         elif kind == "conversation.item.input_audio_transcription.completed":
             self._note_caller_activity()
             text = (event.get("transcript") or "").strip()
+            item_id = event.get("item_id")
+            if item_id and item_id in self._seen_transcriptions:
+                return
+            if item_id:
+                self._seen_transcriptions.add(item_id)
+            if self.greeting_in_progress:
+                return
             if text:
                 self.transcript_log.append({"speaker": "customer", "text": text})
+                matched = None
                 if not self.emergency_escalated:
                     matched = await self._matched_emergency_keyword(text)
                     if matched:
                         self._spawn(self._escalate_emergency(matched, text))
                 await self._save_progress()
+                if not matched:
+                    self._spawn(self._respond_to_caller(text))
+            else:
+                await self._request_response({"type": "response.create", "response": {
+                    "instructions": "Briefly ask the caller to repeat what they said. Do not guess their request or language."}})
+        elif kind == "conversation.item.input_audio_transcription.failed":
+            if not self.greeting_in_progress:
+                await self._request_response({"type": "response.create", "response": {
+                    "instructions": "Briefly ask the caller to repeat what they said. Do not guess their request or language."}})
         elif kind == "response.output_audio_transcript.done":
             text = (event.get("transcript") or "").strip()
             if text and not self.greeting_in_progress:
@@ -1461,6 +1492,25 @@ class RealtimeReceptionist(AIPhoneAgent):
             "note": "Test drive booked. Vehicle confirmation accepted by the sending provider; delivery is not guaranteed." if res.get("mms_dispatched") else "Test drive booked, but the vehicle confirmation was not sent. Explain this and offer team follow-up.",
         }
 
+    async def _select_initial_language(self, text: str) -> None:
+        async with self._language_lock:
+            if self.language_locked or not substantive_speech(text):
+                return
+            decision = await classify_caller_language(text)
+            if self.language_locked:  # A keypad choice made during detection takes precedence.
+                return
+            self._language_decision = (text, decision)
+            self.language = decision.get("requested_language") or decision.get("language") or "en"
+            self.language_locked = True
+            await self._send_openai({"type": "session.update", "session": {"type": "realtime", "instructions": await self.build_instructions()}})
+
+    async def _respond_to_caller(self, text: str) -> None:
+        emergency_before_detection = self.emergency_escalated
+        await self._select_initial_language(text)
+        if self.transferring or self.closed or (self.emergency_escalated and not emergency_before_detection):
+            return
+        await self._request_response()
+
     def _adopt_language(self, language: str | None) -> str:
         """A booking's language hint cannot silently switch the live conversation."""
         return self.language
@@ -1468,6 +1518,11 @@ class RealtimeReceptionist(AIPhoneAgent):
     async def _tool_set_call_language(self, language: str, caller_requested: bool) -> dict:
         if caller_requested is not True or language not in call_phrases.SUPPORTED_LANGUAGES:
             return {"error": "Keep the current language until the caller explicitly requests a supported language."}
+        text = next((turn.get("text", "") for turn in reversed(self.transcript_log) if turn.get("speaker") == "customer"), "")
+        if self._language_decision[0] != text:
+            self._language_decision = (text, await classify_caller_language(text))
+        if self._language_decision[1].get("requested_language") != language:
+            return {"error": "The caller has not explicitly requested this language. Keep the current language."}
         self.language = language
         self.language_locked = True
         self.language_menu_answered = True
@@ -2014,6 +2069,9 @@ class RealtimeReceptionist(AIPhoneAgent):
             await self._announce_emergency_911()
         elif not self.transferring:
             await self.run_tool("transfer_to_human", {"reason": f"emergency keyword detected: {matched_keyword}"})
+            if not self.transferring:
+                await self._request_response({"type": "response.create", "response": {
+                    "instructions": "The urgent transfer is unavailable. Briefly offer to take a message and callback number for the team. Do not claim a transfer succeeded."}})
 
     async def _sms_team_about_emergency(
         self, call_settings: dict, recipients: list[str], matched_keyword: str, text: str
@@ -2081,11 +2139,15 @@ class RealtimeReceptionist(AIPhoneAgent):
 
     async def text_turn(self, text: str) -> str:
         """Text transport for shared business tools; is_simulation controls dry-run actions."""
+        await self._select_initial_language(text)
+        if not self.transcript_log or self.transcript_log[-1] != {"speaker": "customer", "text": text}:
+            self.transcript_log.append({"speaker": "customer", "text": text})
         if not self.sim_history:
             self.sim_history.append({"role": "system", "content": await self.build_instructions()})
             greeting = await self._compose_greeting_text()
             self.sim_history.append({"role": "assistant", "content": greeting})
         self.sim_history.append({"role": "user", "content": text})
+        self.sim_history[0]["content"] = await self.build_instructions()
         chat_tools = [
             {"type": "function", "function": {key: tool[key] for key in ("name", "description", "parameters")}} for tool in TOOLS
         ]
@@ -2098,6 +2160,7 @@ class RealtimeReceptionist(AIPhoneAgent):
             for call in calls:
                 result = await self.run_tool(call["function"]["name"], call["function"].get("arguments") or "{}", invocation_id=call["id"])
                 self.sim_history.append({"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result)})
+            self.sim_history[0]["content"] = await self.build_instructions()
         return "Sorry, could you say that again?"
 
     async def _chat(self, messages: list[dict], tools: list[dict]) -> dict:

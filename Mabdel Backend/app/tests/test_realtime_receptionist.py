@@ -191,7 +191,10 @@ def test_tools_book_a_time_the_caller_named_and_record_it(client, mock_db, monke
         await _until(lambda: len(socket.of_type("conversation.item.create")) == 1)
         output = json.loads(socket.of_type("conversation.item.create")[-1]["item"]["output"])
         assert [slot["time"] for slot in output["slots"]] == ["09:00", "10:00", "11:00"]
-        assert socket.of_type("response.create")[-1] == {"type": "response.create"}  # model continues speaking
+        continuation = socket.of_type("response.create")[-1]
+        assert continuation["type"] == "response.create"  # model continues speaking with its call policy
+        assert "Speak only English" in continuation["response"]["instructions"]
+        assert "Bright Dental" in continuation["response"]["instructions"]
 
         await socket.emit({
             "type": "response.done",
@@ -581,12 +584,17 @@ def test_a_greeting_that_never_finishes_does_not_mute_the_caller(client, mock_db
 def test_the_confirmation_text_uses_the_language_the_caller_spoke(client, mock_db, monkeypatch):
     owner_id = _business(client, mock_db, monkeypatch, "rt-language@example.com")
     socket = FakeOpenAI()
+    async def language_request(text):
+        return {"language": "en", "requested_language": "es" if "Spanish" in text else "fr"}
+    monkeypatch.setattr(realtime, "classify_caller_language", language_request)
 
     async def run():
         agent = _receptionist(mock_db, owner_id, socket)
+        agent.transcript_log.append({"speaker": "customer", "text": "Please speak Spanish"})
         await agent.run_tool("set_call_language", json.dumps({"language": "es", "caller_requested": True}))
         booked = await agent.run_tool("book_appointment", json.dumps({"caller_confirmed": True, "date": "2026-08-18", "time": "10:00", "first_name": "Nadia", "language": "es"}))
         assert booked["outcome"] == "booked" and agent.language == "es"
+        agent.transcript_log.append({"speaker": "customer", "text": "Please speak French"})
         await agent.run_tool("set_call_language", json.dumps({"language": "fr", "caller_requested": True}))
         cancelled = await agent.run_tool("cancel_appointment", json.dumps({"caller_confirmed": True, "appointment_id": booked["appointment_id"], "caller_name": "Nadia", "language": "fr"}))
         assert cancelled["outcome"] == "cancelled"
